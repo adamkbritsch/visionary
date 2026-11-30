@@ -264,6 +264,58 @@ class SshArgv(unittest.TestCase):
             "user@192.0.2.133",
             "~/visionary-worker/bin/vworker", "encode", "abc123", "eyJ4Ijox+/="])
 
+    def test_the_status_probe_shares_one_connection_and_jobs_never(self):
+        # the refresher's probe every REFRESH_SECS rode a fresh login each time and filled the
+        # helper's journal (766 logins overnight, 2026-11-30): it shares ONE connection of
+        # Visionary's own; a job must end with its own connection, so it never shares
+        job = helper.ssh_argv("helper.local", "user", "~/.ssh/k", "192.0.2.133", "en7",
+                              "encode", "abc123", "eyJ4")
+        probe = helper.ssh_argv("helper.local", "user", "~/.ssh/k", "192.0.2.133", "en7",
+                                "status", shared=True)
+        path = helper.control_path("helper.local", "user", "~/.ssh/k", "192.0.2.133", "en7")
+        self.assertIn("ControlMaster=no", job)
+        self.assertIn("ControlPath=none", job)
+        self.assertNotIn("ControlMaster=no", probe)
+        for opt in ("ControlMaster=auto", "ControlPath=" + path,
+                    "ControlPersist=%d" % helper.CONTROL_PERSIST,
+                    "BatchMode=yes", "BindInterface=en7", "HostKeyAlias=helper.local",
+                    "IdentitiesOnly=yes", "ProxyJump=none", "RequestTTY=no"):
+            self.assertIn(opt, probe)
+        self.assertEqual(probe[-2:], [helper.VWORKER, "status"])
+        self.assertTrue(os.path.basename(path).startswith("h-"))
+        self.assertEqual(os.path.dirname(path), os.path.expanduser(helper.CONTROL_DIR))
+        self.assertLess(len(path) + 18, 104)          # a Unix socket path, plus ssh's temp suffix
+
+    def test_the_shared_connection_is_one_per_link_and_settings(self):
+        base = ("helper.local", "user", "~/.ssh/k", "192.0.2.133", "en7")
+        p = helper.control_path(*base)
+        self.assertEqual(p, helper.control_path(*base))       # stable
+        for i, other in enumerate(("other.local", "u2", "~/.ssh/k2", "192.0.2.134", "en8")):
+            changed = list(base)
+            changed[i] = other
+            self.assertNotEqual(p, helper.control_path(*changed), other)
+
+    def test_only_the_status_probe_rides_the_shared_connection(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        seen = []
+        h = helper.Helper("helper.local", "user", "/k", enabled=lambda: True,
+                          route_ok=lambda _h: (True, "wired via en7", "192.0.2.133", "en7", "wired"))
+        self.assertTrue(h.check_route()[0])
+        with mock.patch.object(helper, "CONTROL_DIR", os.path.join(tmp, "cm")), \
+             mock.patch.object(helper, "_run",
+                               side_effect=lambda cmd, timeout, stdin=None:
+                               seen.append(cmd) or (0, '{"version": 1}', "")):
+            h.status()
+            self.assertTrue(os.path.isdir(os.path.join(tmp, "cm")))   # made for its socket
+        self.assertIn("ControlMaster=auto", seen[0])
+        self.assertTrue(any(a.startswith("ControlPath=" + os.path.join(tmp, "cm", "h-"))
+                            for a in seen[0]))
+        for verb in (("encode", "j", "x"), ("put", "j", "rpu.bin", "1"), ("kill", "j")):
+            cmd = h.argv(*verb)
+            self.assertIn("ControlMaster=no", cmd, verb)
+            self.assertIn("ControlPath=none", cmd, verb)
+
     def test_the_put_command_carries_the_byte_count(self):
         argv = helper.ssh_argv("h", "u", "/k", "10.0.0.2", "en5", "put", "job1", "rpu.bin", 4096)
         self.assertEqual(argv[-5:], [helper.VWORKER, "put", "job1", "rpu.bin", "4096"])

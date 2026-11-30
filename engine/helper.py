@@ -126,7 +126,22 @@ HELPER_CODES = frozenset({"battery", "no_ethernet", "game", "busy", "heavy", "lo
 
 # ---- ssh -------------------------------------------------------------------------------------
 
-def ssh_argv(host: str, user: str, key: str, ip: str, iface: str, *remote) -> list:
+CONTROL_DIR = "~/.topaz-pipeline/cm"   # the status probe's shared connection sockets (mode 700)
+CONTROL_PERSIST = 300                   # s a shared connection outlives its last status probe
+
+
+def control_path(host: str, user: str, key: str, ip: str, iface: str) -> str:
+    """PURE. The socket of the ONE connection the status probes to this helper share: named
+    after everything that shapes the connection (address, interface, login, key, host-key
+    alias), so a probe over another link or with other settings never rides an old one. Short
+    on purpose (a Unix socket path is limited to ~104 bytes and ssh adds a temp suffix)."""
+    tag = hashlib.sha256("\0".join((host, user, os.path.expanduser(key), ip, iface))
+                         .encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return os.path.join(os.path.expanduser(CONTROL_DIR), "h-" + tag)
+
+
+def ssh_argv(host: str, user: str, key: str, ip: str, iface: str, *remote,
+             shared: bool = False) -> list:
     """PURE. The protocol's ssh command line running `vworker <remote...>` on the helper.
     It connects to `ip` — the IPv4 the wired-route check resolved `host` to (-4: never an IPv6
     link-local that rides Wi-Fi) — bound to `iface`, that route's wired interface, so pulling
@@ -135,12 +150,23 @@ def ssh_argv(host: str, user: str, key: str, ip: str, iface: str, *remote) -> li
     from the user's ssh config can multiplex, jump or allocate a tty. The remote arguments are
     shell-quoted (the remote side joins them into one command line); every one the protocol
     uses (job ids, names, byte counts, base64) is shell-safe already, so quoting is a no-op for
-    them. VWORKER stays unquoted so the remote shell expands its ~."""
+    them. VWORKER stays unquoted so the remote shell expands its ~.
+    `shared`: the status probe, which the refresher sends every REFRESH_SECS, rides one
+    connection of Visionary's own (control_path, kept CONTROL_PERSIST s after its last use)
+    instead of logging in afresh each time — a fresh login every minute filled the helper's
+    journal (live 2026-11-30: 766 logins overnight). A job (put / encode / kill) never shares:
+    it must end when ITS connection ends."""
+    if shared:
+        mux = ["-o", "ControlMaster=auto",
+               "-o", "ControlPath=" + control_path(host, user, key, ip, iface),
+               "-o", f"ControlPersist={CONTROL_PERSIST}"]
+    else:
+        mux = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
     return [SSH, "-4", "-i", os.path.expanduser(key),
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
             "-o", f"HostKeyAlias={host}", "-o", f"BindInterface={iface}",
-            "-o", "IdentitiesOnly=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "IdentitiesOnly=yes"] + mux + [
             "-o", "ProxyJump=none", "-o", "RequestTTY=no",
             f"{user}@{ip}", VWORKER] + [shlex.quote(str(a)) for a in remote]
 
@@ -668,13 +694,15 @@ class Helper:
         self._codes = {}                         # job -> the "code" of its VWORKER line
         self._last_err = (None, "")              # (rc, ssh's stderr) of the last status probe
 
-    def argv(self, *remote):
+    def argv(self, *remote, shared=False):
+        """The ssh command for `vworker <remote...>` over the last wired route (None: no
+        route). `shared` only for the status probe (ssh_argv)."""
         if self._route is None:
             return None
         if self._argv is not None:
             return self._argv(*remote)
         ip, iface = self._route
-        return ssh_argv(self.host, self.user, self.key, ip, iface, *remote)
+        return ssh_argv(self.host, self.user, self.key, ip, iface, *remote, shared=shared)
 
     # -- availability --------------------------------------------------------------------------
 
@@ -718,9 +746,13 @@ class Helper:
         in _last_err for the tooltip). The wired IPv4s it reports are remembered (_learn_ipv4).
         Never raises."""
         self._last_err = (None, "")
-        cmd = self.argv("status")
+        cmd = self.argv("status", shared=True)   # one shared connection, not a login a minute
         if cmd is None:
             return None
+        try:
+            os.makedirs(os.path.expanduser(CONTROL_DIR), mode=0o700, exist_ok=True)
+        except OSError:
+            pass                                 # ssh then just connects without sharing
         rc, out, err = _run(cmd, STATUS_TIMEOUT)
         self._last_err = (rc, err or "")
         if rc is None:
