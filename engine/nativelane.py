@@ -115,6 +115,28 @@ ITEM_TAIL_GB = 120              # = orchestrator.ITEM_TAIL_GB (test-pinned): the
 NEXT_ITEM_MIN_GB = 150          # the hard minimum of that need
 DISK_MARGIN_GB = 20             # held back from the projection (remux transients, rounding)
 MID_ANALYSIS_FLOOR_GB = 150     # before each analysis intermediate: free - its size >= this
+ALONE_FLOOR_GB = 30             # ...the floor when nothing else in the pipeline is writing
+_FLOOR_FN = None                # set by the orchestrator: () -> the floor that applies right now
+
+
+def set_floor_fn(fn) -> None:
+    """The orchestrator's say on the DV step's disk floor (floor_gb): fn() -> GB."""
+    global _FLOOR_FN
+    _FLOOR_FN = fn
+
+
+def floor_gb() -> int:
+    """The DV step's disk floor right now. MID_ANALYSIS_FLOOR_GB is a margin for OTHER work
+    writing to the scratch beside it (a remux finishing in the background); with nothing else
+    writing, a big write needs only ALONE_FLOOR_GB above it. Live-caught 2026-12-01: Doctor Who
+    S06E00 needed 68 GiB with ~205 GiB free, nothing else running, and was refused for leaving
+    "137 GiB, under the 150 GiB floor" -- then parked, and the next episode's Topaz took the
+    room. The orchestrator says which applies (set_floor_fn); without it, the full floor."""
+    try:
+        v = int(_FLOOR_FN()) if _FLOOR_FN is not None else MID_ANALYSIS_FLOOR_GB
+    except Exception:  # noqa: BLE001 — never a reason to fail the step: the full floor
+        v = MID_ANALYSIS_FLOOR_GB
+    return max(ALONE_FLOOR_GB, min(MID_ANALYSIS_FLOOR_GB, v))
 INTERMEDIATE_BYTES_PER_FRAME = int(6.5 * 1024 ** 2)
                                 # FFVHuff 1080p 4:4:4 10-bit: 2.3 MB/frame on S06E06, ~1.5x the
                                 # FFV1 it replaced; FFV1 measured ~4.1 MB/frame on S06E05's grainy
@@ -531,10 +553,11 @@ def floor_reason(free_bytes: int, frames: int, k: int = 0) -> str | None:
     reason."""
     need = int(frames) * INTERMEDIATE_BYTES_PER_FRAME
     left = int(free_bytes) - need
-    if left >= MID_ANALYSIS_FLOOR_GB * GiB:
+    floor = floor_gb()
+    if left >= floor * GiB:
         return None
     return (f"paused: low disk — analysis chunk {k + 1} needs ~{need / GiB:.0f} GiB and would "
-            f"leave {max(0, left) / GiB:.0f} GiB free, under the {MID_ANALYSIS_FLOOR_GB} GiB floor")
+            f"leave {max(0, left) / GiB:.0f} GiB free, under the {floor} GiB floor")
 
 
 def disk_floor_hook(path: str, free_fn=None):

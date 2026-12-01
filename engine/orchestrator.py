@@ -1723,6 +1723,10 @@ class Orchestrator:
                                                # still reset _tv_since_yt — one lock, no torn RMW/tmp-file
         self._progress_last = 0.0              # time of the last progress update (to spot a stop/resume gap)
         self._parked = set()                   # episodes skipped after repeated failures (this run)
+        self._parked_kept = {}                 # parked key -> the finished Topaz segdir its park kept
+        self._held_cache = (0.0, 0.0)          # (when, GB) of parked_held_gb's last walk
+        import nativelane as _nl
+        _nl.set_floor_fn(self._native_floor_gb)       # the DV step's disk floor (below)
         self._refused = self._load_refused()   # skip-key -> reason: PERMANENT refusals (already-DV).
                                                # Durable — survives Starts, unlike _parked. Written
                                                # only by the run thread (_park_permanent); no lock.
@@ -2547,6 +2551,8 @@ class Orchestrator:
             self._abort.clear()
             self._drain_baseline = None        # fresh run: never inherit a stale drain baseline
             self._parked.clear()               # a manual Start retries everything, incl. parked eps
+            self._parked_kept.clear()          # ...whose kept chunks are then that item's again
+            self._held_cache = (0.0, 0.0)
             self._fail_counts.clear()
             self._gate_deferred.clear()
             self._yt_refresh_at = 0.0           # fresh run: re-scan staging + refresh popular sets at once
@@ -2915,10 +2921,45 @@ class Orchestrator:
                 break
             time.sleep(5)
 
+    def _native_floor_gb(self) -> int:
+        """The DV step's disk floor (nativelane.floor_gb): the full MID_ANALYSIS_FLOOR_GB while
+        anything in the finisher could be writing to the scratch beside it (a remux, its
+        chunks), and ALONE_FLOOR_GB above its own write when the run is alone -- the 150 GiB
+        margin is for OTHER work, and refusing a lone render over it only parked the item and
+        let the next one's Topaz take the room (2026-12-01). Not running: the full floor."""
+        import nativelane as _nl
+        if not self._enabled:
+            return _nl.MID_ANALYSIS_FLOOR_GB
+        if self._in_finisher_keys() or self._finisher_native_segdirs():
+            return _nl.MID_ANALYSIS_FLOOR_GB
+        return _nl.ALONE_FLOOR_GB
+
+    PARKED_HELD_TTL = 30.0                     # s parked_held_gb reuses its last walk
+
+    def parked_held_gb(self) -> float:
+        """GB of finished Topaz chunks that parked items keep in the scratch for the next Start.
+        Nothing else in this run can use that space, so it is NOT the scratch's recyclable
+        working set. Live-caught 2026-12-01: two Doctor Who episodes parked at the DV step held
+        471 GB, the gate counted it as free, and four more episodes started Topaz on a disk that
+        then ran out and were parked one after another. Walks those folders at most every
+        PARKED_HELD_TTL s (the app reads this through /api/state)."""
+        now = time.monotonic()
+        when, held = self._held_cache
+        if when and now - when < self.PARKED_HELD_TTL:
+            return held
+        held = sum(self._dir_gb(d) for key, d in list(self._parked_kept.items())
+                   if key in self._parked and os.path.isdir(d))
+        self._held_cache = (now, held)
+        return held
+
     def _free_scratch_gb(self):
         # Space left for the project = physical free + what topaz-scratch already holds (its own
-        # recyclable working files), so a partially-filled scratch doesn't read as 'no room'.
-        return scratch.available_gb()
+        # recyclable working files), so a partially-filled scratch doesn't read as 'no room' --
+        # except the finished chunks parked items keep for the next Start (parked_held_gb).
+        avail = scratch.available_gb()
+        if avail is None:
+            return None
+        return max(0, int(avail - self.parked_held_gb()))
 
 
     @staticmethod
@@ -2953,6 +2994,11 @@ class Orchestrator:
                     logbook.event(f"parked {ep_disp}: keeping its finished Topaz chunks")
             except OSError:
                 pass
+        if stamp:
+            # Held for the next Start, so no other item can use that space: the disk gate must
+            # not count it as the scratch's own recyclable files (parked_held_gb).
+            self._parked_kept[self._skip_key(p)] = stamp
+            self._held_cache = (0.0, 0.0)
         # ...and a native render's books (<dv_render>.dvrender/: its sidecars, RPU and encodes —
         # nativerender.BOOKS_SUFFIX; absent for every item that never rendered natively).
         legacy_master = legacy_master_names(p)[0]     # pre-Matroska name (2026-10-18)

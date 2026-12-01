@@ -522,16 +522,17 @@ def disk_reason(free_bytes: int, total_bytes: int, need_bytes: int, what: str) -
     that even an EMPTY volume could not meet above the floor raises RuntimeError instead — a
     plain, counted failure, so the fail ladder parks the item rather than holding it forever
     (the unbounded-range livelock, review-caught 2026-10-15)."""
-    floor = DISK_FLOOR_GB * GiB
+    floor_gb = nativelane.floor_gb()           # DISK_FLOOR_GB, or less with nothing else writing
+    floor = floor_gb * GiB
     if total_bytes and need_bytes + floor > total_bytes:
         raise RuntimeError(f"{what} needs ~{need_bytes / GiB:.0f} GiB — more than this volume "
                            f"({total_bytes / GiB:.0f} GiB) can ever hold above the "
-                           f"{DISK_FLOOR_GB} GiB floor")
+                           f"{floor_gb} GiB floor")
     left = int(free_bytes) - int(need_bytes)
     if left >= floor:
         return None
     return (f"paused: low disk — {what} needs ~{need_bytes / GiB:.0f} GiB and would leave "
-            f"{max(0, left) / GiB:.0f} GiB free, under the {DISK_FLOOR_GB} GiB floor")
+            f"{max(0, left) / GiB:.0f} GiB free, under the {floor_gb} GiB floor")
 
 
 def _disk(path: str, usage_fn=None):

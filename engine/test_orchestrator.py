@@ -4201,6 +4201,126 @@ class AnOutageNeverDestroysFinishedWork(unittest.TestCase):
         self.assertFalse(_os.path.exists(p.final))
 
 
+
+class ParkedChunksAreNotFreeSpace(unittest.TestCase):
+    """Live-caught 2026-12-01: two Doctor Who episodes parked at the DV step kept 471 GB of
+    finished Topaz chunks for the next Start, but the disk gate counted every byte of the
+    scratch as recyclable, so it started four more episodes' Topaz on a disk that then ran out
+    -- and parked each of them in turn. Chunks a parked item keeps are not free space."""
+
+    def _paths(self, d, ep="S01E01"):
+        return episode_paths("Show", ep, SRC, scratch_dir=d, nas_tv_root="/Media/TV")
+
+    def _park_at_dv(self, o, d, ep, gb_bytes):
+        import os as _os
+        p = self._paths(d, ep)
+        _os.makedirs(p.segdir, exist_ok=True)
+        with open(_os.path.join(p.segdir, "seg_0000.mov"), "wb") as f:
+            f.truncate(gb_bytes)                      # sparse: counts its size, costs no disk
+        o._parked.add(o._skip_key(p))
+        with mock.patch("topaz.segments_complete", return_value=True), \
+             mock.patch.object(orch, "stage_done", return_value=False):
+            o._sweep_parked_files(p, ep, keep_topaz=True)
+        return p
+
+    def test_a_dv_park_keeps_its_chunks_and_the_gate_leaves_them_out(self):
+        import tempfile, os as _os
+        o = orch.Orchestrator()
+        d = tempfile.mkdtemp()
+        p = self._park_at_dv(o, d, "S01E01", 3 << 30)
+        self.assertTrue(_os.path.isdir(p.segdir))                     # kept for the next Start
+        self.assertEqual(o._parked_kept, {o._skip_key(p): p.segdir})
+        self.assertAlmostEqual(o.parked_held_gb(), 3.0, places=2)
+        with mock.patch("scratch.available_gb", return_value=10):
+            self.assertEqual(o._free_scratch_gb(), 7)                 # 10 counted, 3 held
+        with mock.patch("scratch.available_gb", return_value=2):
+            self.assertEqual(o._free_scratch_gb(), 0)                 # never negative
+        with mock.patch("scratch.available_gb", return_value=None):
+            self.assertIsNone(o._free_scratch_gb())
+
+    def test_a_start_gives_the_chunks_back_to_their_items(self):
+        import tempfile
+        o = orch.Orchestrator()
+        self._park_at_dv(o, tempfile.mkdtemp(), "S01E02", 2 << 30)
+        self.assertGreater(o.parked_held_gb(), 1.9)
+        o._parked.discard(next(iter(o._parked_kept)))                 # no longer parked
+        o._held_cache = (0.0, 0.0)
+        self.assertEqual(o.parked_held_gb(), 0.0)
+
+    def test_a_park_that_keeps_nothing_holds_nothing(self):
+        import tempfile, os as _os
+        o = orch.Orchestrator()
+        p = self._paths(tempfile.mkdtemp(), "S01E03")
+        _os.makedirs(p.segdir, exist_ok=True)
+        open(_os.path.join(p.segdir, "seg_0000.mov"), "w").write("x")
+        o._parked.add(o._skip_key(p))
+        with mock.patch.object(orch, "stage_done", return_value=False):
+            o._sweep_parked_files(p, "S01E03", keep_topaz=False)   # a park at the Topaz step
+        self.assertEqual(o._parked_kept, {})
+        self.assertEqual(o.parked_held_gb(), 0.0)
+
+    def test_the_walk_is_cached(self):
+        import tempfile
+        o = orch.Orchestrator()
+        self._park_at_dv(o, tempfile.mkdtemp(), "S01E04", 1 << 30)
+        first = o.parked_held_gb()
+        with mock.patch.object(orch.Orchestrator, "_dir_gb", side_effect=AssertionError("walked")):
+            self.assertEqual(o.parked_held_gb(), first)               # within PARKED_HELD_TTL
+
+
+
+class TheDvFloorIsForOtherWork(unittest.TestCase):
+    """Live-caught 2026-12-01: Doctor Who S06E00's DV render needed 68 GiB with ~205 GiB free
+    and nothing else running, and was refused for leaving "137 GiB, under the 150 GiB floor"
+    -- five times, then parked, and the next episode's Topaz took the room. The 150 GiB is a
+    margin for OTHER work writing beside the DV step; alone, the step needs ALONE_FLOOR_GB."""
+
+    def setUp(self):
+        import nativelane
+        self.addCleanup(nativelane.set_floor_fn, orch.ORCH._native_floor_gb)
+
+    def test_the_floor_follows_the_orchestrator_within_its_bounds(self):
+        import nativelane
+        nativelane.set_floor_fn(None)
+        self.assertEqual(nativelane.floor_gb(), 150)                  # nobody says: the full floor
+        for said, got in ((30, 30), (150, 150), (5, 30), (900, 150), (80, 80)):
+            nativelane.set_floor_fn(lambda v=said: v)
+            self.assertEqual(nativelane.floor_gb(), got, said)
+
+        def boom():
+            raise RuntimeError("x")
+        nativelane.set_floor_fn(boom)
+        self.assertEqual(nativelane.floor_gb(), 150)                  # never a reason to fail
+
+    def test_s06e00_would_have_gone_through_alone(self):
+        import nativelane, nativerender
+        GiB = 1 << 30
+        nativelane.set_floor_fn(lambda: nativelane.ALONE_FLOOR_GB)
+        self.assertIsNone(nativerender.disk_reason(205 * GiB, 1900 * GiB, 68 * GiB, "finish"))
+        self.assertIsNone(nativelane.floor_reason(205 * GiB, 65400 // 4))
+        nativelane.set_floor_fn(lambda: nativelane.MID_ANALYSIS_FLOOR_GB)
+        why = nativerender.disk_reason(205 * GiB, 1900 * GiB, 68 * GiB, "the DV render's finish")
+        self.assertIn("under the 150 GiB floor", why)
+        nativelane.set_floor_fn(lambda: nativelane.ALONE_FLOOR_GB)
+        why = nativerender.disk_reason(80 * GiB, 1900 * GiB, 68 * GiB, "the DV render's finish")
+        self.assertIn("under the 30 GiB floor", why)                  # truly no room: still a hold
+
+    def test_the_orchestrator_says_alone_only_while_running_with_nothing_finishing(self):
+        import nativelane
+        o = orch.Orchestrator()
+        self.assertEqual(o._native_floor_gb(), nativelane.MID_ANALYSIS_FLOOR_GB)   # not running
+        o._enabled = True
+        with mock.patch.object(o, "_finisher_native_segdirs", return_value=[]):
+            self.assertEqual(o._native_floor_gb(), nativelane.ALONE_FLOOR_GB)
+            with o._finisher_lock:
+                o._in_finisher.add("Show|S01E01")
+            self.assertEqual(o._native_floor_gb(), nativelane.MID_ANALYSIS_FLOOR_GB)
+            with o._finisher_lock:
+                o._in_finisher.clear()
+        with mock.patch.object(o, "_finisher_native_segdirs", return_value=["/s/x.segments"]):
+            self.assertEqual(o._native_floor_gb(), nativelane.MID_ANALYSIS_FLOOR_GB)
+
+
 class SendsPreemptAtTheNextSafeBoundary(unittest.TestCase):
     """The run-now yield had fired ZERO times in the whole log. Two reasons, both fixed:
     locating only happened at selection, so a send delivered mid-item was invisible to the

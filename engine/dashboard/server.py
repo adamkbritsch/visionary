@@ -127,6 +127,15 @@ def collect_scratch():
     # Space left for the project = physical free + topaz-scratch's own usage (its recyclable
     # working files), so a partially-filled scratch isn't counted against the pipeline.
     free_gb = scratch.available_gb(path)
+    # ...less the finished Topaz chunks parked items keep for the next Start: no other item can
+    # use that space, and the pipeline's own disk gate leaves it out too (parked_held_gb), so the
+    # app's low-disk notice and a "paused — low disk" hold read the same number.
+    try:
+        held = orchestrator.ORCH.parked_held_gb()
+    except Exception:  # noqa: BLE001 — a display number, never a reason to fail the state
+        held = 0.0
+    if free_gb is not None:
+        free_gb = max(0, int(free_gb - held))
     # BOTH numbers, because they answer different questions. `free_gb` is what the pipeline
     # has to play with — it counts the working files as available, since cleanup recycles them
     # every item. `disk_free_gb` is what the DISK says right now, with those files still on it.
