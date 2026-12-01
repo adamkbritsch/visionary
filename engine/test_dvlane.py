@@ -1253,3 +1253,24 @@ class CachedDownloadsGiveWay(_Lane):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TheMovieBeingUpscaledKeepsItsRoom(_Lane):
+    """User, 2026-12-01: a movie the pipeline is upscaling has the disk to itself — the DV 7
+    queue starts nothing that would take the room that movie will still write."""
+
+    def test_the_floor_is_the_movies_room_when_that_is_more(self):
+        self.assertEqual(self.lane._floor(), (400 * GB, "Visionary's floor"))
+        self.lane.leave_room(lambda: 600 * GB)
+        self.assertEqual(self.lane._floor()[0], 600 * GB)
+        self.lane.leave_room(lambda: 100 * GB)
+        self.assertEqual(self.lane._floor()[0], 400 * GB)              # never below the floor
+        self.lane.leave_room(lambda: 1 / 0)
+        self.assertEqual(self.lane._floor()[0], 400 * GB)              # a broken hook: the floor
+
+    def test_it_waits_while_the_movie_needs_the_room(self):
+        with mock.patch.object(dvlane.shutil, "disk_usage", return_value=mock.Mock(free=500 * GB)):
+            self.assertIsNotNone(self.lane._pick_fetch())               # 500 free, 400 floor: fits
+            self.lane.leave_room(lambda: 600 * GB)
+            self.assertIsNone(self.lane._pick_fetch())
+        self.assertIn("the 600 GB the movie being upscaled still needs", self.lane._note)

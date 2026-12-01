@@ -6746,3 +6746,195 @@ class TopazIsDoneWhileItsChunksAreFreed(unittest.TestCase):
              mock.patch.object(orch, "_native_encoded", return_value=False), \
              mock.patch.object(orch, "_native_ready", return_value=False):
             self.assertFalse(orch.stage_done("topaz", p))
+
+
+class AMovieHasTheDiskToItself(unittest.TestCase):
+    """User, 2026-12-01: "for movies, you don't let the previous thing process fully before doing
+    the movie ... movies should process independently of other temporary space held by other
+    visionary things". A movie waits for the finisher to empty, its Topaz clears other items'
+    cached downloads for the room it will write, and the prefetcher and the DV 7 queue leave that
+    room alone until it hands off."""
+
+    SEP = orch.Orchestrator.TV_KEY_SEP
+
+    def _movie(self):
+        return orch.movie_paths("Film (2001).mkv", "/Media/Movies/Film", "Film (2001)")
+
+    def _owning(self, o, *keys):
+        with o._finisher_lock:
+            o._in_finisher.update(keys)
+
+    def test_a_movie_waits_while_the_finisher_owns_an_earlier_item(self):
+        o = orch.Orchestrator()
+        self._owning(o, f"Show{self.SEP}S01E01")
+        o.state["finishing"] = {"ep": "S01E01", "stage": "upload"}
+        with mock.patch.object(orch, "stage_done", return_value=False):
+            msg = o._movie_must_wait(self._movie())
+        self.assertIn("Film (2001): waiting for S01E01 to finish", msg)
+        self.assertIn("remux, upload, clean-up", msg)
+
+    def test_it_names_a_queued_item_even_with_no_lane_running(self):
+        o = orch.Orchestrator()
+        self._owning(o, f"Show{self.SEP}S01E01", f"Show{self.SEP}S01E02")
+        with mock.patch.object(orch, "stage_done", return_value=False):
+            self.assertIn("waiting for 2 earlier items", o._movie_must_wait(self._movie()))
+
+    def test_it_starts_once_the_finisher_is_empty(self):
+        o = orch.Orchestrator()
+        with mock.patch.object(orch, "stage_done", return_value=False):
+            self.assertIsNone(o._movie_must_wait(self._movie()))
+
+    def test_episodes_and_videos_never_wait_for_it(self):
+        o = orch.Orchestrator()
+        self._owning(o, f"Show{self.SEP}S01E01")
+        with mock.patch.object(orch, "stage_done", return_value=False):
+            self.assertIsNone(o._movie_must_wait(episode_paths("Show", "S01E02", SRC)))
+            self.assertIsNone(o._movie_must_wait(
+                youtube_paths("Chan", "/staging/Chan/Video [abc123].mp4", "Video")))
+
+    def test_a_movie_with_its_gpu_stages_done_goes_straight_on(self):
+        o = orch.Orchestrator()
+        self._owning(o, f"Show{self.SEP}S01E01")
+        with mock.patch.object(orch, "stage_done", return_value=True):
+            self.assertIsNone(o._movie_must_wait(self._movie()))
+
+    def test_the_durable_list_alone_never_holds_a_movie(self):
+        # An entry that cannot be rebuilt stays on the durable list for good; only what the
+        # finisher really owns (in flight or queued) may hold a movie.
+        o = orch.Orchestrator()
+        with o._finisher_lock:
+            o._finisher_persisted = {"x": {"kind": "episode", "series": "Show", "ep": "S01E01",
+                                           "source_basename": SRC}}
+        with mock.patch.object(orch, "stage_done", return_value=False):
+            self.assertIsNone(o._movie_must_wait(self._movie()))
+
+    def test_the_run_loop_holds_a_due_movie_before_any_of_its_work(self):
+        o = orch.Orchestrator()
+        self._owning(o, f"Show{self.SEP}S01E01")
+        o._enabled = True
+        o._caffeinate = object()
+        seen = []
+
+        def stop(_secs):
+            seen.append(dict(o.state.get("hold") or {}))
+            o._enabled = False
+        m = self._movie()
+        with mock.patch.object(o, "_power_ok", return_value=("run", None)), \
+             mock.patch.object(o, "_low_disk_pause", return_value=None), \
+             mock.patch.object(o, "_finisher_backlogged", return_value=False), \
+             mock.patch.object(o, "_refresh_youtube"), \
+             mock.patch.object(o, "_next_episode", return_value=(m, "ok")), \
+             mock.patch.object(orch, "stage_done", return_value=False), \
+             mock.patch.object(o, "_sleep", side_effect=stop), \
+             mock.patch.object(o, "_process") as proc:
+            o._run()
+        proc.assert_not_called()
+        self.assertEqual(seen[0]["code"], "movie-wait")
+
+    def test_its_room_is_its_projection_less_the_topaz_it_has_written(self):
+        o = orch.Orchestrator()
+        self.assertEqual(o._movie_room_gb(), 0)                       # no movie on the run
+        o._movie_pick = self._movie()
+        with mock.patch.object(orch, "_item_projection", return_value=(624, True)) as proj, \
+             mock.patch.object(o, "_topaz_working_bytes", return_value=100 * 1024 ** 3):
+            self.assertEqual(o._movie_room_gb(), 524)
+            self.assertEqual(o._movie_room_gb(), 524)
+        proj.assert_called_once()                                     # measured once, then kept
+
+    def test_an_unmeasured_movie_leaves_only_the_usual_room(self):
+        o = orch.Orchestrator()
+        o._movie_pick = self._movie()
+        with mock.patch.object(orch, "_item_projection", return_value=(400, False)) as proj, \
+             mock.patch.object(o, "_topaz_working_bytes", return_value=0):
+            o._movie_room_gb()
+            self.assertEqual(o._prefetch_room_gb(), orch._prefetch_gate_gb())
+            o._movie_room_gb()
+        self.assertEqual(proj.call_count, 3)          # a stand-in is never kept: every ask probes
+
+    def test_the_doorstep_clears_only_the_cached_downloads_it_needs(self):
+        o = orch.Orchestrator()
+        with mock.patch.object(o, "_movie_room_gb", return_value=600), \
+             mock.patch.object(orch.scratch, "physical_free_gb", return_value=450), \
+             mock.patch.object(orch.logbook, "event"), \
+             mock.patch.object(o, "_evict_prefetch", return_value=150 * 10 ** 9) as ev:
+            o._make_room_for_movie(self._movie(), "Film (2001)")
+        self.assertEqual(ev.call_args[0][0], 150 * 1024 ** 3)
+        with mock.patch.object(o, "_movie_room_gb", return_value=600), \
+             mock.patch.object(orch.scratch, "physical_free_gb", return_value=700), \
+             mock.patch.object(o, "_evict_prefetch") as ev:
+            o._make_room_for_movie(self._movie(), "Film (2001)")
+        ev.assert_not_called()                                        # room already there
+
+    def test_topaz_starts_only_after_the_room_is_made(self):
+        o = orch.Orchestrator(); o._enabled = True
+        m = self._movie()
+        order = []
+        with mock.patch.object(orch, "stage_done", side_effect=lambda st, _p, **_k: st != "topaz"), \
+             mock.patch.object(orch, "apply_container", side_effect=lambda x: x), \
+             mock.patch.object(o, "_claim_prefetched"), \
+             mock.patch.object(o, "_reclaim_for_pipeline"), \
+             mock.patch.object(o, "_native_overlap_hold", return_value=None), \
+             mock.patch("stages.route_refusal", return_value=None), \
+             mock.patch.object(o, "_lease_hold", return_value=None), \
+             mock.patch.object(o, "_make_room_for_movie",
+                               side_effect=lambda *_a: order.append("room")), \
+             mock.patch("stages.run_stage", side_effect=lambda st, *_a, **_k:
+                        (order.append(st), setattr(o, "_enabled", False), (False, "stop"))[-1]):
+            o._process(m)
+        self.assertEqual(order[:2], ["room", "topaz"])
+        self.assertIs(o._movie_pick.movie, True)
+
+    def _round(self, movie_room):
+        o = orch.Orchestrator(); o._enabled = True
+        p = episode_paths("A", "S01E01", SRC)
+        free = orch._prefetch_gate_gb() + 100
+        with mock.patch.object(orch, "_prefetch_cap_gb", return_value=100), \
+             mock.patch.object(o, "_prefetch_candidates", return_value=[p]), \
+             mock.patch.object(o, "_purge_prefetch_orphans"), \
+             mock.patch.object(orch, "apply_container", side_effect=lambda q: q), \
+             mock.patch.object(orch, "stage_done", return_value=False), \
+             mock.patch.object(orch.scratch, "physical_free_gb", return_value=free), \
+             mock.patch.object(orch.scratch, "folder_used_gb", return_value=0), \
+             mock.patch.object(o, "_plex_started_now", return_value=False), \
+             mock.patch.object(orch, "_dv_reserve_gb", return_value=0), \
+             mock.patch.object(o, "_movie_room_gb", return_value=movie_room), \
+             mock.patch.object(o, "_download_once", return_value=(True, "ok")) as dl, \
+             mock.patch.object(o, "_sleep", side_effect=lambda _s: setattr(o, "_enabled", False)):
+            o._prefetch()
+        return dl, free
+
+    def test_the_prefetcher_leaves_the_movie_its_room(self):
+        dl, free = self._round(0)
+        dl.assert_called_once()                                       # no movie: as before
+        dl, free = self._round(free)                                  # the movie needs all of it
+        dl.assert_not_called()
+        dl, _ = self._round(free - orch.PREFETCH_GATE_MARGIN_GB - 10)  # room for both
+        dl.assert_called_once()
+
+    def test_the_hand_off_gives_the_room_back(self):
+        o = orch.Orchestrator()
+        m = self._movie()
+        o._movie_pick = m
+        with mock.patch.object(orch, "_native_claimed", return_value=False), \
+             mock.patch.object(o, "_drop_topaz_intermediates"), \
+             mock.patch.object(o, "_advance_cadence_at_handoff"), \
+             mock.patch.object(o, "_save_finisher_persisted_locked"), \
+             mock.patch.object(orch.logbook, "event"):
+            o._hand_to_finisher(m)
+        self.assertIsNone(o._movie_pick)
+        self.assertEqual(o._movie_room_gb(), 0)
+
+    def test_enable_has_the_dv7_queue_leave_the_movie_its_room(self):
+        import dvlane
+        o = orch.Orchestrator()
+        old_cache, old_room = dvlane.LANE._cache, dvlane.LANE._room_fn
+        try:
+            with mock.patch.object(o, "_start_caffeinate"), \
+                 mock.patch.object(o, "_finisher_reconcile"), \
+                 mock.patch.object(o, "_ensure"):
+                o.enable()
+            with mock.patch.object(o, "_movie_room_gb", return_value=3):
+                self.assertEqual(dvlane.LANE._room_fn(), 3 * 1024 ** 3)
+        finally:
+            dvlane.LANE._cache, dvlane.LANE._room_fn = old_cache, old_room
+            o._enabled = False

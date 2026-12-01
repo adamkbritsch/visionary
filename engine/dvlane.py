@@ -199,6 +199,7 @@ class Lane:
         self._throttle_cache = (0.0, True)
         self._plex_busy_cache = (0.0, None)
         self._cache = None                # (scratch folder fn, evict fn) — see use_cache
+        self._room_fn = None              # bytes the pipeline's movie still writes — see leave_room
         self._active = None               # the movie the fetch thread is working on
 
     # ---- lifecycle -----------------------------------------------------------------------
@@ -583,6 +584,25 @@ class Lane:
         it could free right now."""
         self._cache = (scratch, evict)
 
+    def leave_room(self, fn):
+        """A MOVIE THE PIPELINE IS UPSCALING HAS THE DISK TO ITSELF (user, 2026-12-01: "movies
+        should process independently of other temporary space held by other visionary things").
+        `fn()` is the bytes that movie will still write, 0 while the pipeline is on no movie; the
+        lane starts nothing that would take that room (see _floor)."""
+        self._room_fn = fn
+
+    def _floor(self) -> tuple:
+        """(bytes this lane must leave free, what they are for): the pipeline's floor, or the room
+        the movie being upscaled still needs when that is more."""
+        floor = _floor_bytes()
+        try:
+            movie = int(self._room_fn() or 0) if self._room_fn else 0
+        except Exception:  # noqa: BLE001 — unknown: the floor stands, as before
+            movie = 0
+        if movie > floor:
+            return movie, "the room the movie being upscaled still needs"
+        return floor, "Visionary's floor"
+
     def _same_disk(self) -> bool:
         try:
             return os.stat(self._cache[0]()).st_dev == os.stat(WORK_ROOT).st_dev
@@ -604,7 +624,7 @@ class Lane:
         size across one pick, so a long queue measures it once, not once per movie."""
         memo = {} if memo is None else memo
         size, have = int(e.get("bytes") or 0), local_bytes(e["host"])
-        free, floor = shutil.disk_usage(WORK_ROOT).free, _floor_bytes()
+        free, floor = shutil.disk_usage(WORK_ROOT).free, self._floor()[0]
         if fits(size, have, free, floor):
             return True
         if "cache" not in memo:
@@ -663,12 +683,14 @@ class Lane:
             if self._room(e, memo):
                 self._note = None
                 return e
-        free, floor = shutil.disk_usage(WORK_ROOT).free, _floor_bytes()
+        free, (floor, what) = shutil.disk_usage(WORK_ROOT).free, self._floor()
         cache = memo["cache"] if "cache" in memo else self._cache_bytes()
         need = disk_need(todo[0].get("bytes") or 0, local_bytes(todo[0]["host"]))
         more = f" + {cache / 1e9:.0f} GB of cached downloads it can clear" if cache else ""
+        above = (f"Visionary's {floor / 1024 ** 3:.0f} GB floor" if what == "Visionary's floor"
+                 else f"the {floor / 1024 ** 3:.0f} GB the movie being upscaled still needs")
         self._note = (f"waiting for disk: {todo[0].get('title')} needs {need / 1e9:.0f} GB above "
-                      f"Visionary's {floor / 1024 ** 3:.0f} GB floor ({free / 1e9:.0f} GB free{more})")
+                      f"{above} ({free / 1e9:.0f} GB free{more})")
         return None
 
     def _fetch_loop(self):

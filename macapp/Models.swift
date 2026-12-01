@@ -54,7 +54,7 @@ struct ProgressDTO: Codable {
 
 struct HoldDTO: Codable {
     var code: String?           // "power"|"power-grace"|"disk"|"backlog"|"dv-gate"|"dual-remux"
-                                // |"retry"|"nas"|"empty"|"done"|"parked"
+                                // |"retry"|"nas"|"empty"|"done"|"parked"|"movie-wait"
     var secs: Int?              // power-grace: seconds until the run pauses
     var attempt: Int?           // retry: which attempt this is...
     var of: Int?                // ...out of how many before it counts as a real stall

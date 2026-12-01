@@ -1752,6 +1752,9 @@ class Orchestrator:
         self._held_cache = (0.0, 0.0)          # (when, GB) of parked_held_gb's last walk
         import nativelane as _nl
         _nl.set_floor_fn(self._native_floor_gb)       # the DV step's disk floor (below)
+        self._movie_pick = None                # the MOVIE the run thread is on: it has the disk to
+                                               # itself, and _movie_room_gb is the room others leave it
+        self._movie_proj = ("", 0)             # (its key, its MEASURED projection) — probed once
         self._refused = self._load_refused()   # skip-key -> reason: PERMANENT refusals (already-DV).
                                                # Durable — survives Starts, unlike _parked. Written
                                                # only by the run thread (_park_permanent); no lock.
@@ -2613,6 +2616,7 @@ class Orchestrator:
         try:
             import dvlane
             dvlane.LANE.use_cache(scratch.default_scratch, self._evict_prefetch)
+            dvlane.LANE.leave_room(lambda: self._movie_room_gb() * 1024 ** 3)
             dvlane.LANE.start()
         except Exception as e:  # noqa: BLE001 — the lane must never keep the pipeline from starting
             logbook.exception("dv lane start", e)
@@ -2874,6 +2878,7 @@ class Orchestrator:
                     self._sleep(15); continue
                 self._refresh_youtube()                         # pick up whatever youtarr downloaded since
                 ep, why = self._next_episode()
+                self._movie_pick = ep if getattr(ep, "movie", False) else None   # its room (below)
                 if ep is None:
                     self.state["current"] = None                 # nothing processing → header falls back to up-next
                     if why == "unreachable":     # NAS listing came back empty — a blip, not 'done'
@@ -2918,6 +2923,12 @@ class Orchestrator:
                         self._hold("done", "series complete — nothing left to upscale")
                         self._sleep(self._retry_seconds())
                     continue
+                if (wmsg := self._movie_must_wait(ep)) is not None:
+                    # A MOVIE has the disk to itself: the previous item finishes completely
+                    # (remux, upload, clean-up) before the movie's download and Topaz begin.
+                    self.state["current"] = None
+                    self._hold("movie-wait", wmsg)
+                    self._sleep(DRAIN_POLL_SECONDS); continue
                 if (dmsg := self._native_overlap_hold(ep)) is not None:
                     # U2: a native finisher item still holds its chunks — this item starts only
                     # once raw free covers its OWN projected need (the loop-top gate could not
@@ -2936,6 +2947,7 @@ class Orchestrator:
             logbook.exception("orchestrator loop", e)
             self.state["ended_reason"] = f"loop crashed: {e.__class__.__name__}: {e}"
         finally:
+            self._movie_pick = None                  # no movie on the run: nothing to leave room for
             self.state.update(running=False, stage=None, current=None,
                               stage_active=False, hold=None)
             self.state["message"] = self.state.get("ended_reason") or "stopped"
@@ -3284,6 +3296,77 @@ class Orchestrator:
                     f"(frees when that remux passes)")
         return None
 
+    # ---- a MOVIE has the disk to itself (user, 2026-12-01: "movies should process independently
+    # of other temporary space held by other visionary things") -----------------------------------
+
+    def _movie_must_wait(self, ep) -> str | None:
+        """A movie does not START while the finisher still owns an earlier item — its remux, its
+        upload, or the cleanup that deletes its working files. It used to start beside them (the
+        backlog gate holds only at two waiting items), so it began its download and its Topaz on
+        a disk still holding the previous item's files: short of the room it needs, the biggest
+        working set the pipeline makes. The hold message, or None. Only items the finisher really
+        owns count (_in_finisher: in flight or queued), never the durable list alone — an entry
+        that cannot be rebuilt stays on it for good and would hold every movie forever. A movie
+        whose GPU stages are already done writes nothing more here (it goes straight to the
+        finisher), so it never waits."""
+        if not getattr(ep, "movie", False):
+            return None
+        owned = self._in_finisher_keys() - {self._skip_key(ep)}
+        if not owned:
+            return None
+        try:
+            if stage_done("dv", ep):
+                return None
+        except Exception:  # noqa: BLE001 — unknown: the movie waits, the safe side
+            pass
+        lanes = [str(f["ep"]) for f in (self.state.get("finishing") or {},
+                                        self.state.get("finishing2") or {}) if f.get("ep")]
+        who = (" and ".join(lanes) if lanes
+               else "the previous item" if len(owned) == 1 else f"{len(owned)} earlier items")
+        return (f"{ep.series or transfer.display_name(ep.ep)}: waiting for {who} to finish in the "
+                f"background (remux, upload, clean-up) — a movie starts with the disk to itself")
+
+    def _movie_room_gb(self) -> int:
+        """GiB the movie the run thread is on will still write before it hands off — the room the
+        prefetcher and the DV 7 queue leave it. Its projection (_item_projection: ProRes +
+        ITEM_TAIL_GB, probed once it is measured) less the Topaz output already on disk, as U2
+        counts it; 0 when the run is on no movie. Until the movie's runtime can be measured the
+        projection is the flat floor, the room everything leaves already, so nothing changes
+        before then."""
+        p = self._movie_pick
+        if p is None:
+            return 0
+        try:
+            key = self._skip_key(p)
+            known, gb = self._movie_proj
+            if known != key:
+                gb, measured = _item_projection(p)
+                if measured:
+                    self._movie_proj = (key, gb)
+            return max(0, int(gb) - self._topaz_working_bytes(p) // (1024 ** 3))
+        except Exception:  # noqa: BLE001 — a reserve, never a reason to stop anything
+            return 0
+
+    def _prefetch_room_gb(self) -> int:
+        """Raw free the prefetcher leaves the pipeline, on top of the DV 7 queue's room: the floor
+        plus its margin — or, while the run is on a movie, the room that movie will still write plus
+        the margin when that is more."""
+        return max(_prefetch_gate_gb(), self._movie_room_gb() + PREFETCH_GATE_MARGIN_GB)
+
+    def _make_room_for_movie(self, p, ep_disp) -> None:
+        """At a movie's Topaz doorstep: other items' cached downloads (the prefetch buffer, every
+        file of which downloads again in its turn) make way until raw free covers what the movie
+        will still write. Least imminent first, and never the movie's own files — those were
+        claimed into the main scratch before this (_evict_prefetch)."""
+        need = self._movie_room_gb()
+        phys = scratch.physical_free_gb()
+        if not need or phys is None or phys >= need:
+            return
+        freed = self._evict_prefetch((need - phys) * 1024 ** 3, reason=f"the movie {ep_disp}")
+        if freed:
+            logbook.event(f"{ep_disp}: cleared {freed / 1e9:.1f} GB of cached downloads so the movie "
+                          f"has its ~{need} GB of room (they download again in their turn)")
+
 
     def refresh_youtube_meta(self):
         """A setting the baked popular sets depend on changed (max_youtube_minutes):
@@ -3477,7 +3560,7 @@ class Orchestrator:
                 pass
         return n
 
-    def _evict_prefetch(self, nbytes: int, dry_run: bool = False) -> int:
+    def _evict_prefetch(self, nbytes: int, dry_run: bool = False, reason: str = "DV 7 queue") -> int:
         """THE DV 7 QUEUE > CACHED DOWNLOADS (user, 2026-09-30): clear at least `nbytes` of the
         prefetch buffer for the DV lane (dvlane.Lane._room). Least imminent first — files no pending
         item owns, then pending items from the furthest out to the next one up — so the item about
@@ -3537,7 +3620,7 @@ class Orchestrator:
                 if lock is not None:
                     lock.release()
         if freed:
-            print(f"[disk] DV 7 queue > cached downloads: cleared {freed / 1e9:.1f} GB of the "
+            print(f"[disk] {reason} > cached downloads: cleared {freed / 1e9:.1f} GB of the "
                   f"prefetch buffer", flush=True)
         return freed
 
@@ -3597,8 +3680,9 @@ class Orchestrator:
                     free = scratch.physical_free_gb()             # gate on RAW free — the buffer is what we
                     if free is None or free < _prefetch_gate_gb():  # fill, so it can't count as 'available'
                         break                                     # to itself (else it overcommits disk)
-                    if free - _dv_reserve_gb() < _prefetch_gate_gb():
-                        break                                     # the DV 7 queue's room comes first
+                    if free - _dv_reserve_gb() < self._prefetch_room_gb():
+                        break                                     # the DV 7 queue's room comes first,
+                                                                  # and a movie's (the disk is its own)
                     if scratch.folder_used_gb(scratch.prefetch_dir()) >= cap:
                         break                                     # HARD CAP: queued content ≤ cap GB
 
@@ -3853,6 +3937,7 @@ class Orchestrator:
         self.state.update(episode=ep_disp, current=p.item_view(), message=f"working {p.series} {ep_disp}")
         self._claim_prefetched(p)      # pull any prefetched source+CFR from the buffer into main scratch
         p = apply_container(p)         # resume: if the source is already on disk, lock its container
+        self._movie_pick = p if p.movie else None    # the room others leave it (_movie_room_gb)
         # Every item — TV, movie, or YouTube — runs its GPU stages START-TO-FINISH in one go
         # (the 90-min movie/YouTube turn system is gone — user-dictated). The tail
         # (remux/upload/cleanup) belongs to the FINISHER thread — this loop runs ONLY the
@@ -3882,6 +3967,10 @@ class Orchestrator:
                     self._park_item(p, ep_disp, 1, "dv", f"no native Dolby Vision path — {why}")
                     self._sleep(5)
                     return
+            if st == "topaz" and p.movie:
+                # A MOVIE has the disk to itself: cached downloads of other items make way for
+                # what it will write (they download again in their turn).
+                self._make_room_for_movie(p, p.series or ep_disp)
             native = None          # the route the native render makes this item on (st == "dv")
             if st == "dv":
                 # THE CHUNK LANE first: an eligible TV episode is analysed straight from its Topaz
@@ -4867,6 +4956,8 @@ class Orchestrator:
         shutil.rmtree(p.segdir, ignore_errors=True)
 
     def _hand_to_finisher(self, p: EpisodePaths):
+        if p.movie:
+            self._movie_pick = None   # its writes are done; its remux is guarded by the finisher floor
         big = p.movie
         if not big:
             # gauge by the ACTUAL working set: a feature-length YouTube video's topaz output is
