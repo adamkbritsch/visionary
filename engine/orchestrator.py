@@ -176,6 +176,29 @@ def _min_free_gb() -> int:
 ITEM_TAIL_GB = 120
 
 
+# A park is "for lack of room" when its last failure says so: the DV step's floor ("needs ~N
+# GiB and would leave M GiB free, under the F GiB floor": it wants N + F free), a write that hit
+# a full disk, or a Topaz failure with the disk all but full (Topaz only says "Conversion
+# failed!"). Such an item needs that much free space, and comes back by itself once it is there.
+_ROOM_FLOOR_RE = re.compile(r"needs ~(\d+) GiB and would leave \d+ GiB free, under the (\d+) GiB floor")
+ROOM_FULL_GB = 10                       # a Topaz failure with less free than this: a full disk
+
+
+def room_need_gb(msg, stage, projected_gb, phys_free_gb):
+    """PURE. GB of free space a parked item needs when its park was for lack of room (msg: its
+    last failure; projected_gb: _projected_item_gb, what the whole item needs), else None."""
+    text = " ".join(str(msg or "").split())
+    m = _ROOM_FLOOR_RE.search(text)
+    if m:
+        return int(m.group(1)) + int(m.group(2))
+    low = text.lower()
+    if "no space left on device" in low or "enospc" in low:
+        return int(projected_gb)
+    if stage == "topaz" and phys_free_gb is not None and phys_free_gb < ROOM_FULL_GB:
+        return int(projected_gb)
+    return None
+
+
 def _projected_item_gb(p) -> int:
     """RAW free space this item needs to complete, DERIVED FROM ITS RUNTIME.
 
@@ -1724,6 +1747,8 @@ class Orchestrator:
         self._progress_last = 0.0              # time of the last progress update (to spot a stop/resume gap)
         self._parked = set()                   # episodes skipped after repeated failures (this run)
         self._parked_kept = {}                 # parked key -> the finished Topaz segdir its park kept
+        self._parked_room = {}                 # parked key -> GB of free space it needs (a park
+                                               # for lack of room: room_need_gb); back when there
         self._held_cache = (0.0, 0.0)          # (when, GB) of parked_held_gb's last walk
         import nativelane as _nl
         _nl.set_floor_fn(self._native_floor_gb)       # the DV step's disk floor (below)
@@ -2552,6 +2577,7 @@ class Orchestrator:
             self._drain_baseline = None        # fresh run: never inherit a stale drain baseline
             self._parked.clear()               # a manual Start retries everything, incl. parked eps
             self._parked_kept.clear()          # ...whose kept chunks are then that item's again
+            self._parked_room.clear()
             self._held_cache = (0.0, 0.0)
             self._fail_counts.clear()
             self._gate_deferred.clear()
@@ -2934,6 +2960,39 @@ class Orchestrator:
             return _nl.MID_ANALYSIS_FLOOR_GB
         return _nl.ALONE_FLOOR_GB
 
+    def room_alerts(self) -> dict:
+        """{parked key: {"need_gb", "short_gb"}} for the items skipped this run for lack of room:
+        the free space each needs, and how much more the disk must free for it (0: there is
+        room now, and the next pick takes it again). The queue shows it on the item's row."""
+        free = scratch.physical_free_gb()
+        out = {}
+        for key, need in list(self._parked_room.items()):
+            if key in self._parked:
+                short = max(0, int(need) - int(free)) if free is not None else int(need)
+                out[key] = {"need_gb": int(need), "short_gb": short}
+        return out
+
+    def _release_roomy_parks(self) -> None:
+        """Items skipped for lack of room come back by themselves once the disk has the room
+        they need -- no Start needed (2026-12-01: parks were for the whole run, so space freed
+        by hand did nothing until the next Start). Their kept chunks are theirs again."""
+        if not self._parked_room:
+            return
+        free = scratch.physical_free_gb()
+        if free is None:
+            return
+        for key, need in list(self._parked_room.items()):
+            if key in self._parked and free >= int(need):
+                self._parked.discard(key)
+                self._parked_room.pop(key, None)
+                self._parked_kept.pop(key, None)
+                self._fail_counts.pop(key, None)
+                self._held_cache = (0.0, 0.0)
+                logbook.event(f"{key.replace(self.TV_KEY_SEP, ' ')}: room is back ({free} GB free, "
+                              f"needs {need}) — back in the queue")
+            elif key not in self._parked:
+                self._parked_room.pop(key, None)
+
     PARKED_HELD_TTL = 30.0                     # s parked_held_gb reuses its last walk
 
     def parked_held_gb(self) -> float:
@@ -3045,6 +3104,16 @@ class Orchestrator:
         run thread's and the finisher's fail paths."""
         self._parked.add(self._skip_key(p))
         self._fail_counts.pop(self._skip_key(p), None)
+        # Skipped for LACK OF ROOM? Then it says how much it needs (the queue's alert) and comes
+        # back by itself once that much is free (_release_roomy_parks).
+        try:
+            need = room_need_gb(last_msg, st, _projected_item_gb(p), scratch.physical_free_gb())
+        except Exception:  # noqa: BLE001 — an alert, never a reason to fail the park
+            need = None
+        if need:
+            self._parked_room[self._skip_key(p)] = int(need)
+        else:
+            self._parked_room.pop(self._skip_key(p), None)
         # SWEEP THE ABANDONED WORKING SET. Parking stops all work on an item but nothing
         # ever came back for its files: only the cleanup STAGE deletes them, and a parked
         # item never reaches it. So each park leaked its source + CFR + ProRes segdir +
@@ -3605,6 +3674,7 @@ class Orchestrator:
         not by _yt_priority_waiting, so the in-flight topaz yielded to it three times in two
         seconds (nothing could be served) until the livelock guard silenced it. With the
         download stage yielding too, that phantom would have cost a CFR per item."""
+        self._release_roomy_parks()                          # room back? those items count again
         return (self._parked | set(self._refused)            # + PERMANENT refusals (already-DV, durable)
                 | self._gate_deferred                        # + fast items still waiting at the doorstep
                 | self._in_finisher_keys()                   # + items the FINISHER already owns (still

@@ -1098,6 +1098,39 @@ def api_install_dv_probe():
 
 
 def up_next(limit=10, current=None, inflight=None):
+    """The queue preview (_up_next_list), each item skipped this run for lack of room carrying
+    the free space it needs and how much more the disk must free for it (_with_room_alerts)."""
+    return _with_room_alerts(_up_next_list(limit, current, inflight))
+
+
+def _with_room_alerts(items):
+    """An item the run skipped for lack of room gets room_need_gb (the free space it needs) and
+    room_gb (how much more the disk must free; 0: there is room now, and it is picked up again
+    on its own) from orchestrator.room_alerts, for its row's alert (user-dictated 2026-12-01)."""
+    try:
+        alerts = orchestrator.ORCH.room_alerts()
+    except Exception:  # noqa: BLE001 — an alert, never a reason to fail the queue
+        return items
+    if not alerts:
+        return items
+    sep = orchestrator.Orchestrator.TV_KEY_SEP
+    for it in items:
+        kind = it.get("kind")
+        if kind == "episode":
+            key = f"{it.get('series')}{sep}{it.get('ep')}"
+        elif kind == "movie":
+            key = it.get("name")
+        elif kind == "youtube":
+            key = os.path.splitext(it.get("name") or it.get("source_name") or "")[0]
+        else:
+            continue
+        a = alerts.get(key)
+        if a:
+            it["room_need_gb"], it["room_gb"] = a["need_gb"], a["short_gb"]
+    return items
+
+
+def _up_next_list(limit=10, current=None, inflight=None):
     """The queue as the pipeline will actually serve it: the PRIORITY BOOK first, then the
     ordinary cadence (`_up_next_cadence`).
 
@@ -1184,6 +1217,8 @@ def _up_next_cadence(limit=10, current=None, inflight=None):
         import orchestrator as _orch                           # done since the last YouTube video) + the
         tv_since = max(0, int(getattr(_orch.ORCH, "_tv_since_yt", 0)))   # PARKED set (skipped like reality)
         parked = getattr(_orch.ORCH, "_parked", None) or set()
+        # a video skipped for lack of ROOM stays listed: its row says how much room it needs
+        parked = set(parked) - set(getattr(_orch.ORCH, "_parked_room", None) or ())
         in_burst = max(0, int(getattr(_orch.ORCH, "_yt_in_burst", 0)))   # of THIS burst, already done
     except Exception:
         tv_since, parked, in_burst = 0, set(), 0

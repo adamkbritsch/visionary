@@ -4321,6 +4321,48 @@ class TheDvFloorIsForOtherWork(unittest.TestCase):
             self.assertEqual(o._native_floor_gb(), nativelane.MID_ANALYSIS_FLOOR_GB)
 
 
+
+class SkippedForRoom(unittest.TestCase):
+    """An item skipped for lack of room says how much room it needs (the queue's alert) and
+    comes back by itself once the disk has it (user-dictated 2026-12-01)."""
+
+    def test_which_parks_are_for_room_and_what_they_need(self):
+        f = orch.room_need_gb
+        floor = ("paused: low disk — the DV render's finish needs ~68 GiB and would leave 137 "
+                 "GiB free, under the 150 GiB floor — and nothing in the pipeline can free room")
+        self.assertEqual(f(floor, "dvrender", 300, 205), 68 + 150)
+        self.assertEqual(f("CFR convert failed: Error writing trailer: No space left on device",
+                           "download", 40, 0), 40)
+        self.assertEqual(f("Conversion failed!", "topaz", 190, 3), 190)      # a full disk
+        self.assertIsNone(f("Conversion failed!", "topaz", 190, 500))         # not a room problem
+        self.assertIsNone(f("checksum mismatch", "download", 40, 0))
+
+    def _parked(self, o, ep, msg, st, projected, free):
+        p = episode_paths("Show", ep, SRC, scratch_dir="/s", nas_tv_root="/Media/TV")
+        with mock.patch.object(o, "_sweep_parked_files"), mock.patch.object(o, "_hold"), \
+             mock.patch.object(orch, "_projected_item_gb", return_value=projected), \
+             mock.patch("scratch.physical_free_gb", return_value=free):
+            o._park_item(p, ep, 5, st, msg)
+        return o._skip_key(p)
+
+    def test_the_alert_says_how_much_more_room_and_it_comes_back_by_itself(self):
+        o = orch.Orchestrator()
+        k = self._parked(o, "S01E01", "Conversion failed!", "topaz", 190, 2)
+        other = self._parked(o, "S01E02", "checksum mismatch", "download", 190, 2)
+        self.assertEqual(o._parked_room, {k: 190})                    # only the room park
+        with mock.patch("scratch.physical_free_gb", return_value=40):
+            self.assertEqual(o.room_alerts(), {k: {"need_gb": 190, "short_gb": 150}})
+            o._release_roomy_parks()
+            self.assertIn(k, o._parked)                               # still short of room
+        with mock.patch("scratch.physical_free_gb", return_value=200):
+            self.assertEqual(o.room_alerts()[k]["short_gb"], 0)
+            skip = o._selection_skip()                                # the pick releases it
+        self.assertNotIn(k, skip)
+        self.assertNotIn(k, o._parked)
+        self.assertEqual(o._parked_room, {})
+        self.assertIn(other, o._parked)                               # a non-room park stays
+
+
 class SendsPreemptAtTheNextSafeBoundary(unittest.TestCase):
     """The run-now yield had fired ZERO times in the whole log. Two reasons, both fixed:
     locating only happened at selection, so a send delivered mid-item was invisible to the

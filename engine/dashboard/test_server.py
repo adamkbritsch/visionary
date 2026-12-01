@@ -167,6 +167,32 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class RoomAlertsOnTheQueue(unittest.TestCase):
+    """An item skipped for lack of room carries, on its queue row, the free space it needs and
+    how much more the disk must free (user-dictated 2026-12-01)."""
+
+    def test_each_kind_finds_its_own_alert(self):
+        sep = server.orchestrator.Orchestrator.TV_KEY_SEP
+        alerts = {"Doctor Who (2005)" + sep + "S06E02": {"need_gb": 190, "short_gb": 150},
+                  "Heat (1995).mkv": {"need_gb": 420, "short_gb": 300},
+                  "Kurzgesagt - Neptune [or7HNFrK3Lg]": {"need_gb": 40, "short_gb": 0}}
+        items = [{"kind": "episode", "series": "Doctor Who (2005)", "ep": "S06E02"},
+                 {"kind": "episode", "series": "Doctor Who (2005)", "ep": "S06E03"},
+                 {"kind": "movie", "name": "Heat (1995).mkv"},
+                 {"kind": "youtube", "name": "Kurzgesagt - Neptune [or7HNFrK3Lg].mp4"}]
+        with mock.patch.object(server.orchestrator.ORCH, "room_alerts", return_value=alerts):
+            out = server._with_room_alerts(items)
+        self.assertEqual((out[0]["room_need_gb"], out[0]["room_gb"]), (190, 150))
+        self.assertNotIn("room_gb", out[1])                       # not skipped
+        self.assertEqual((out[2]["room_need_gb"], out[2]["room_gb"]), (420, 300))
+        self.assertEqual((out[3]["room_need_gb"], out[3]["room_gb"]), (40, 0))   # room is back
+
+    def test_a_broken_alert_source_never_costs_the_queue(self):
+        items = [{"kind": "episode", "series": "S", "ep": "S01E01"}]
+        with mock.patch.object(server.orchestrator.ORCH, "room_alerts", side_effect=RuntimeError):
+            self.assertEqual(server._with_room_alerts(items), items)
+
+
 class CompanionEndpoint(unittest.TestCase):
     """POST /api/companion action routing + the DV combine-only add rejection."""
 

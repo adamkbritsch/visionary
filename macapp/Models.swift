@@ -810,6 +810,10 @@ struct UpNextDTO: Codable, Identifiable {
     var name: String?          // movies + youtube (basename → remove/reorder key)
     var channel: String?       // youtube: which channel
     var priority: Bool?        // youtube: "run now" pressed — jumps the queue at the next boundary
+    // skipped this run for lack of room: the free space it needs, and how much more the disk
+    // must free for it (0: there is room now — the next pick takes it again). nil: not skipped
+    var room_need_gb: Int?
+    var room_gb: Int?
     // sent, but youtarr is still fetching it — it holds its place in the queue and says so
     // rather than claiming it runs next (a 4K fetch is minutes, and hiding it read as "the
     // send did nothing")

@@ -3710,6 +3710,26 @@ private struct VideoGroupRow: View {
 // "Next up" — collapsed shows the next item; tap to expand the next ~10 that will actually
 // process (queued movies jump ahead of episodes).
 /// A run of consecutive up-next entries. A run of 2+ YouTube videos becomes ONE slot.
+/// The queue row's alert for an item the run skipped for lack of room (user-dictated
+/// 2026-12-01: "saying it needs more room if it's been skipped and specify how much room it
+/// needs"): how much more the disk must free for it. Brightness, never hue; the title gives way
+/// to it (fixedSize). Gone once there is room: the next pick takes the item again by itself.
+private struct RoomAlert: View {
+    let short: Int
+    let need: Int?
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "externaldrive.badge.exclamationmark").font(.system(size: 10))
+            Text("Skipped · needs \(short) GB more room").lineLimit(1)
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(DS.steelBright)
+        .fixedSize()
+        .help((need.map { "Skipped for lack of disk space: it needs about \($0) GB free. " } ?? "Skipped for lack of disk space. ")
+              + "Free up \(short) GB and it is picked up again on its own.")
+    }
+}
+
 struct UpNextGroup: Identifiable {
     let startIndex: Int
     let items: [UpNextDTO]
@@ -3818,6 +3838,9 @@ private struct UpNextView: View {
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .background(RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous).fill(Color.white.opacity(0.08))).foregroundStyle(DS.steelBright)
             Text(epTitle(it.source_name)).fontWeight(.semibold).lineLimit(1)
+        }
+        if let short = it.room_gb, short > 0 {
+            RoomAlert(short: short, need: it.room_need_gb)
         }
     }
     @ViewBuilder func controls(_ it: UpNextDTO, _ idx: Int) -> some View {
