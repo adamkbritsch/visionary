@@ -121,6 +121,10 @@ DEFAULT_SETTINGS = {
                                 # the Mac takes back any segment it drops. Off = exactly the old remux.
                                 # Settings > Setup > Helper fills the three below; while the host
                                 # or the user is empty the helper reads "not set up".
+    "helper_remote": False,     # REMOTE CONNECTION (2026-12-07): with no wired route the helper may
+                                # help over its VPN tunnel (Tailscale), paced to at most half the
+                                # link it measures and always leaving 60 Mbps free for a 4K stream
+                                # (helper.REMOTE_*). Off = wired only, exactly as before.
     "helper_host": "",          # the helper's host name or IPv4 address
     "helper_user": "",          # its ssh login
     "helper_key": "~/.ssh/id_ed25519_visionary_helper",   # the ssh private key the Mac logs in
@@ -350,7 +354,8 @@ def helper_set_up(s: dict) -> bool:
 
 VALIDATORS = {"nas_network": _valid_nas_network,
               "plex_throttle": _valid_plex_throttle,
-              "helper_enabled": _valid_helper_enabled}
+              "helper_enabled": _valid_helper_enabled,
+              "helper_remote": _valid_helper_enabled}     # off unless clearly on, like the helper
 
 
 _LOGGED: set = set()             # set_settings' messages already logged (once each, per process)

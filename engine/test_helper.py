@@ -84,8 +84,13 @@ def final(result, why, frames, rc, code=None):
     sys.stderr.flush()
     sys.exit(rc)
 
+if verb == "sink":                       # vworker sink <bytes> [remote]: the link check
+    data = sys.stdin.buffer.read()
+    log("calls.log", {"verb": "sink", "args": args, "got": len(data)})
+    print(json.dumps({"ok": True, "bytes": len(data), "timed": len(data), "secs": 0.5}))
+    sys.exit(0)
 if verb == "status":
-    log("calls.log", {"verb": "status"})
+    log("calls.log", {"verb": "status", "args": args} if args else {"verb": "status"})
     p = os.path.join(root, "status.json")
     print("Welcome to Linux")          # a login banner line before the JSON
     print(open(p).read().strip() if os.path.exists(p) else json.dumps(
@@ -226,14 +231,19 @@ class _RefusingHelper:
 
 
 _NO_REAL_REFRESH = mock.patch.object(helper, "_summary_helper", _RefusingHelper)
+# the Remote connection switch is the real settings file's otherwise: OFF for every test that
+# does not inject remote= itself, so this Mac's own setting never reaches a test
+_NO_REAL_REMOTE = mock.patch.object(helper, "_remote_setting", lambda: False)
 
 
 def setUpModule():
     _NO_REAL_REFRESH.start()
+    _NO_REAL_REMOTE.start()
 
 
 def tearDownModule():
     helper.reset_state()
+    _NO_REAL_REMOTE.stop()
     _NO_REAL_REFRESH.stop()
 
 
@@ -2797,3 +2807,301 @@ class SetupJobTargets(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- the remote connection (2026-12-07: Settings > Helper > Remote connection) ------------------
+
+TS_IP = "100.79.196.81"
+REMOTE_ROUTE = (True, f"remote via utun4 ({TS_IP})", TS_IP, "utun4", "remote")
+NO_CABLE = (False, "the route to helper.test is Wi-Fi (en0)", "192.0.2.77", "en0", "wifi")
+
+
+class RemotePure(unittest.TestCase):
+    def test_the_share_leaves_a_4k_stream_its_room(self):
+        f = helper.remote_cap_mbps
+        self.assertEqual(f(1000), 500.0)          # half of a gigabit
+        self.assertEqual(f(200), 100.0)           # half...
+        self.assertEqual(f(100), 40.0)            # ...but never under 60 left free
+        self.assertEqual(f(65), 0.0)              # 5 Mbps left to it: not worth sending
+        self.assertEqual(f(0), 0.0)
+        self.assertEqual(f(None), 0.0)
+        self.assertEqual(f("junk"), 0.0)
+
+    def test_tunnels_and_their_names(self):
+        self.assertTrue(helper.is_tunnel("utun4"))
+        for iface in ("en0", "en12", "bridge0", None, ""):
+            self.assertFalse(helper.is_tunnel(iface), iface)
+        self.assertEqual(helper.link_name(TS_IP, "utun4"), "Tailscale")
+        self.assertEqual(helper.link_name("10.8.0.2", "utun7"), "utun7")
+
+    def test_a_remote_address_counts_only_through_a_tunnel(self):
+        def run(cmd, timeout):
+            ip = cmd[-1]
+            return 0, "   interface: %s\n" % ("utun4" if ip == TS_IP else "en0"), ""
+        self.assertEqual(helper.remote_route_ok(["192.0.2.133", TS_IP], run=run), REMOTE_ROUTE)
+        ok, why, ip, iface, code = helper.remote_route_ok(["192.0.2.133"], run=run)
+        self.assertEqual((ok, code), (False, "unreachable"))
+        self.assertIn("192.0.2.133 (en0)", why)
+        self.assertEqual(helper.remote_route_ok([], run=run)[4], "unreachable")
+
+    def peers(self, *peers):
+        td = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, td, True)
+        cli = os.path.join(td, "tailscale")
+        open(cli, "w").close()
+        out = json.dumps({"Peer": {str(i): p for i, p in enumerate(peers)}})
+        return [cli], (lambda cmd, timeout: (0, out, ""))
+
+    def test_the_tailscale_peer_named_like_the_helper(self):
+        ally = {"HostName": "ally-bazzite", "DNSName": "ally-bazzite.tail1.ts.net.",
+                "TailscaleIPs": [TS_IP, "fd7a::1"], "Online": True}
+        nas = {"HostName": "adamsnas", "DNSName": "adamsnas.tail1.ts.net.",
+               "TailscaleIPs": ["100.101.1.1"], "Online": True}
+        clis, run = self.peers(ally, nas)
+        self.assertEqual(helper.tailscale_peer_ips("bazzite.local", run=run, clis=clis), [TS_IP])
+        self.assertEqual(helper.tailscale_peer_ips("ally-bazzite", run=run, clis=clis), [TS_IP])
+        self.assertEqual(helper.tailscale_peer_ips("baz", run=run, clis=clis), [])     # no word
+        self.assertEqual(helper.tailscale_peer_ips("192.0.2.133", run=run, clis=clis), [])
+        clis, run = self.peers(dict(ally, Online=False))
+        self.assertEqual(helper.tailscale_peer_ips("bazzite.local", run=run, clis=clis), [])
+        clis, run = self.peers(ally, dict(ally, HostName="bazzite-2", DNSName="bazzite-2.t."))
+        self.assertEqual(helper.tailscale_peer_ips("bazzite.local", run=run, clis=clis), [])
+        self.assertEqual(helper.tailscale_peer_ips("bazzite.local", run=run, clis=[]), [])
+
+    def test_the_stream_keeps_to_its_pace(self):
+        import io
+        t = [0.0]
+        slept = []
+
+        def sleep(s):
+            slept.append(s)
+            t[0] += s
+        src, dst = io.BytesIO(b"x" * 400), io.BytesIO()
+        dst.close = lambda: None                         # keep it readable after the copy
+        sent = helper._paced_copy(src, dst, 100.0, clock=lambda: t[0], sleep=sleep, chunk=100)
+        self.assertEqual((sent, dst.getvalue()), (400, b"x" * 400))
+        self.assertEqual(slept, [1.0, 1.0, 1.0])         # 100 bytes a second, no burst
+        self.assertAlmostEqual(t[0], 3.0)
+
+    def test_a_name_that_does_not_resolve_falls_back_to_the_last_cable_address(self):
+        def run(cmd, timeout):
+            return 1, "", ""
+        r = helper.wired_route_ok("bazzite.local", resolve=lambda h: None, run=run,
+                                  fallback=["192.0.2.133"])
+        self.assertNotEqual(r[1], "cannot resolve bazzite.local to an IPv4 address")
+        r = helper.wired_route_ok("bazzite.local", resolve=lambda h: None, run=run, fallback=[])
+        self.assertEqual(r[:2], (False, "cannot resolve bazzite.local to an IPv4 address"))
+
+
+class RemoteConnection(FakeRemoteCase):
+    def remote_helper(self, route=NO_CABLE, probe=lambda: 200.0, remote=lambda: True,
+                      argv=None, **kw):
+        seen = {"peers": 0, "remote_route": []}
+
+        def peers(host):
+            seen["peers"] += 1
+            return [TS_IP]
+
+        def remote_route(ips):
+            seen["remote_route"].append(list(ips))
+            return REMOTE_ROUTE
+        h = self.helper(route_ok=lambda host, **k: route, remote=remote, peer_ips=peers,
+                        remote_route=remote_route, probe=probe, **kw)
+        if argv is not None:
+            h._argv = argv
+        return h, seen
+
+    def status_args(self):
+        return [c.get("args") for c in self.calls() if c["verb"] == "status"]
+
+    def test_off_nothing_remote_is_even_looked_for(self):
+        h, seen = self.remote_helper(remote=lambda: False)
+        self.assertEqual(h.availability()[2], "wifi")
+        self.assertEqual((seen["peers"], seen["remote_route"]), (0, []))
+        self.assertEqual(self.calls(), [])
+
+    def test_no_cable_route_helps_over_tailscale(self):
+        h, seen = self.remote_helper()
+        self.assertEqual(h.available(), (True, "ready over the remote link: up to 100 of 200 Mbps"))
+        self.assertEqual((h._route, h._link), ((TS_IP, "utun4"), "remote"))
+        self.assertEqual(self.status_args(), [["remote"]])           # `vworker status remote`
+        self.assertEqual(h.argv("sink", "5")[-2:], ["5", "remote"])
+        self.assertEqual(h.argv("encode", "j", "b64")[-3:], ["encode", "j", "b64"])
+
+    def test_a_cable_route_always_wins(self):
+        h, seen = self.remote_helper(route=ROUTE)
+        self.assertEqual(h.available(), (True, "ready"))
+        self.assertEqual(h._link, "wired")
+        self.assertEqual(seen["remote_route"], [])
+        self.assertEqual(self.status_args(), [None])
+
+    def test_a_silent_cable_goes_remote_and_the_encode_check_agrees(self):
+        # away from home its LAN address still routes over this Mac's cable, but nothing
+        # answers there: the remote route instead, and the next route check stays on it
+        real = fake_argv(self.fakes["vworker"], self.root)
+
+        def argv(*r):
+            return real(*r) if r[0] != "status" or r[-1] == "remote" else ["false"]
+        h, seen = self.remote_helper(route=ROUTE, argv=argv)
+        self.assertEqual(h.available()[0], True)
+        self.assertEqual(h._link, "remote")
+        self.assertEqual(h.check_route()[0], True)
+        self.assertEqual(h._link, "remote")                          # the cable sits out a while
+
+    def test_a_link_too_slow_to_share_sits_out(self):
+        h, _seen = self.remote_helper(probe=lambda: 65.0)
+        ok, why, code = h.availability()
+        self.assertEqual((ok, code), (False, "slow_link"))
+        self.assertIn("60 kept free for a 4K stream", why)
+        self.assertEqual(helper.summarize_verdict(False, code),
+                         ("paused", "the remote link is too slow to share"))
+
+    def test_the_link_is_measured_once_per_ttl(self):
+        n = {"probes": 0}
+
+        def probe():
+            n["probes"] += 1
+            return 300.0
+        t = [1000.0]
+        h, _seen = self.remote_helper(probe=probe, clock=lambda: t[0])
+        h.available()
+        t[0] += helper.AVAIL_TTL + 1                                 # a fresh status, same link
+        h.available()
+        self.assertEqual(n["probes"], 1)
+        t[0] += helper.REMOTE_PROBE_TTL
+        h.available()
+        self.assertEqual(n["probes"], 2)
+
+    def test_a_real_sink_measures_the_link(self):
+        h, _seen = self.remote_helper(probe=None)
+        self.assertTrue(h.check_route()[0])
+        rate = h._measure_link()
+        sinks = [c for c in self.calls() if c["verb"] == "sink"]
+        self.assertEqual([c["args"][-1] for c in sinks], ["remote", "remote"])
+        self.assertEqual(sinks[0]["got"], helper.PROBE_FIRST_BYTES)
+        self.assertGreater(sinks[1]["got"], helper.PROBE_FIRST_BYTES * 2)     # sized to the rate
+        self.assertAlmostEqual(rate, round(sinks[1]["got"] * 8 / 0.5 / 1e6, 1))
+
+    def test_addresses_are_kept_across_a_relaunch(self):
+        self.set_status(ipv4=["192.0.2.133"], remote_ipv4=[TS_IP])
+        h = self.helper()
+        self.assertTrue(h.available()[0])
+        helper._WIRED_IPS.clear()
+        helper._ADDRS.clear()
+        helper._ADDRS_READ[0] = False                                # as after a relaunch
+        self.assertEqual(helper.stored_addrs(h._id, "ipv4"), ["192.0.2.133"])
+        self.assertEqual(helper.stored_addrs(h._id, "remote_ipv4"), [TS_IP])
+        got = []
+
+        def route_ok(host, prefer=None, fallback=None):
+            got.append(fallback)
+            return ROUTE
+        h2 = self.helper(route_ok=route_ok)
+        h2.check_route()
+        self.assertEqual(got, [["192.0.2.133"]])
+
+    def test_over_a_remote_route_cable_addresses_are_only_a_fallback(self):
+        # reached over its tunnel, the helper's cable addresses may be a far network's: never
+        # trusted as its wired list, only kept for the next check to try when the name fails
+        self.set_status(ipv4=["10.0.0.5"], remote_ipv4=[TS_IP])
+        h, _seen = self.remote_helper()
+        self.assertTrue(h.available()[0])
+        self.assertEqual(helper._known_ipv4(h._id), [])
+        self.assertEqual(helper.stored_addrs(h._id, "ipv4"), ["10.0.0.5"])
+        self.assertEqual(helper.stored_addrs(h._id, "remote_ipv4"), [TS_IP])
+
+    def test_a_tunnel_contact_at_home_finds_the_cable_again(self):
+        # mDNS fails: reached over Tailscale, it lists its cable address; once the cable sits out
+        # its silence the wired check tries that address, and a wired answer wins again
+        self.set_status(ipv4=["192.0.2.133"], remote_ipv4=[TS_IP])
+        got = []
+
+        def route_ok(host, prefer=None, fallback=None):
+            got.append((prefer, fallback))
+            if prefer or fallback:
+                ip = (prefer or fallback)[0]
+                return True, f"wired via en7 ({ip})", ip, "en7", "wired"
+            return False, f"cannot resolve {host} to an IPv4 address", None, None, "unreachable"
+        h, _seen = self.remote_helper(route=None)
+        h._route_ok = route_ok
+        self.assertTrue(h.available()[0])
+        self.assertEqual(h._link, "remote")                          # first: the tunnel
+        self.assertEqual(h.check_route()[0], True)
+        self.assertEqual((h._link, h._route), ("wired", ("192.0.2.133", "en7")))   # then the cable
+
+    def test_an_old_worker_is_told_to_be_installed_again(self):
+        old = ["/bin/sh", "-c", "echo 'usage: vworker status | put <job_id> <name> <bytes>' >&2; exit 1"]
+        h, _seen = self.remote_helper(argv=lambda *r: old)
+        ok, why, code = h.availability()
+        self.assertEqual((ok, code), (False, "mismatch"))
+        self.assertIn("install it again from Settings > Setup > Helper", why)
+
+    def test_a_remote_encode_says_so_in_its_spec_and_is_paced(self):
+        h, _seen = self.remote_helper()
+        self.assertTrue(h.available()[0])
+        part = os.path.join(self.td, "seg_0001.hevc.remote.part")
+        dec = [sys.executable, self.fakes["ffmpeg"], "-frames:v", "12"]
+        got, why, kind = h.encode_segment(dec, EncodeSegment.ARGS, None, 12, part)
+        self.assertEqual((got, kind), (12, "ok"), why)
+        spec = self.calls("encode.log")[-1]["spec"]
+        self.assertIs(spec.get("remote"), True)
+
+    def test_a_remote_route_with_no_measured_share_sends_nothing(self):
+        h, _seen = self.remote_helper()
+        self.assertTrue(h.check_route()[0])
+        part = os.path.join(self.td, "seg_0002.hevc.remote.part")
+        dec = [sys.executable, self.fakes["ffmpeg"], "-frames:v", "12"]
+        got, why, kind = h.encode_segment(dec, EncodeSegment.ARGS, None, 12, part)
+        self.assertEqual((got, kind), (None, "refused"))
+        self.assertIn("no measured share", why)
+        self.assertEqual(self.calls("encode.log"), [])
+
+    def test_a_wired_encode_spec_carries_no_remote(self):
+        h = self.helper()
+        self.assertTrue(h.available()[0])
+        part = os.path.join(self.td, "seg_0003.hevc.remote.part")
+        dec = [sys.executable, self.fakes["ffmpeg"], "-frames:v", "12"]
+        self.assertEqual(h.encode_segment(dec, EncodeSegment.ARGS, None, 12, part)[2], "ok")
+        self.assertNotIn("remote", self.calls("encode.log")[-1]["spec"])
+
+
+class RemoteStatusLine(StatusSummary):
+    def test_the_line_and_tooltip_name_the_remote_link(self):
+        self.probe(answer=(True, "ready over the remote link: up to 100 of 200 Mbps", "ready"))
+        hid = ("helper.test", "user", "/nonexistent/key")
+        with helper._STATE_LOCK:
+            helper._LAST_ROUTE[hid] = (TS_IP, "utun4", "remote")
+            helper._LINK[hid] = {"t": 0.0, "ip": TS_IP, "capacity": 200.0, "cap": 100.0}
+        st = self.settle(lambda s: s["state"] == "ready")
+        self.assertEqual(ui_line(st), "Helper ready · over Tailscale · waiting for the next segment")
+        self.assertEqual(st["tooltip"], f"helper.test · {TS_IP} over Tailscale · up to 100 of 200 Mbps")
+
+
+class RemoteSwitchOff(RemoteConnection):
+    """Switched off mid-stream, a remote segment stops within REMOTE_OFF_POLL s and goes back to
+    the Mac as an abort: nothing counted, no cooldown."""
+
+    def test_switching_remote_off_stops_the_stream_at_once(self):
+        state = {"on": True}
+        h, _seen = self.remote_helper(remote=lambda: state["on"])
+        self.assertTrue(h.available()[0])
+        part = os.path.join(self.td, "seg_0004.hevc.remote.part")
+        dec = [sys.executable, self.fakes["ffmpeg"], "-frames:v", "400"]
+        timer = threading.Timer(0.6, lambda: state.update(on=False))
+        with mock.patch.dict(os.environ, {"FAKE_DEC_SLEEP": "0.02"}), \
+             mock.patch.object(helper, "REMOTE_OFF_POLL", 0.2):
+            t0 = time.monotonic()
+            timer.start()
+            got, why, kind = h.encode_segment(dec, EncodeSegment.ARGS, None, 400, part)
+        timer.cancel()
+        self.assertEqual((got, kind), (None, "aborted"))
+        self.assertEqual(why, "aborted: the remote connection was switched off")
+        self.assertLess(time.monotonic() - t0, 5.0)                  # not the 8 s the stream needs
+        self.assertFalse(os.path.exists(part))
+        with helper._STATE_LOCK:
+            self.assertLess(helper._AVAIL.get(h._id, {}).get("cool", 0.0), time.monotonic())
+
+    # the RemoteConnection tests themselves run once, in their own class
+    for _name in [n for n in dir(RemoteConnection) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name

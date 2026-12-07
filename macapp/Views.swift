@@ -4123,6 +4123,29 @@ private struct HelperRow: View {
     }
 }
 
+/// The helper's REMOTE CONNECTION (2026-12-07; engine/helper.py REMOTE_*): with no wired route it
+/// helps over its VPN (Tailscale), paced to a share of the link that leaves a 4K stream its room.
+/// Shown only while the Helper itself is on: off, this switch would do nothing.
+private struct HelperRemoteRow: View {
+    @EnvironmentObject var store: AppStore
+    private var on: Bool { store.state?.settings?.helper_remote ?? false }
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Remote connection").font(.system(size: 13, weight: .medium))
+                Text("When the helper isn't on this network, it helps over Tailscale. It uses at most half the connection and always leaves 60 Mbps free, so a 4K stream still plays.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            Toggle("", isOn: Binding(get: { on },
+                                     set: { v in Task { await store.saveSettings(["helper_remote": v]) } }))
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
+    }
+}
+
 /// Which of the Mac's links the big NAS transfers take — the upscale pipeline's downloads and
 /// uploads and the Dolby Vision 7 -> 8.1 lane (engine/nas_link.py; user-dictated 2026-09-30).
 private struct NasNetworkRow: View {
@@ -4205,6 +4228,8 @@ struct SettingsPopover: View {
                 NasNetworkRow()
                 PlexThrottleRow()
                 if store.state?.settings?.helperConfigured == true { HelperRow() }   // set up in Setup
+                if store.state?.settings?.helperConfigured == true,
+                   store.state?.settings?.helper_enabled == true { HelperRemoteRow() }
 
                 Divider()
 

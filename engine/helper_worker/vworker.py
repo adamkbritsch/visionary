@@ -17,7 +17,17 @@ Wire protocol v1 (the Mac half lives in engine/helper.py):
                                    (true / false; null without systemd-inhibit or where a rest
                                    manager runs); "game" names a running game, "resting_game" a
                                    resting one (which does not count); "mem_available_gb" is
-                                   MemAvailable (null: unreadable)
+                                   MemAvailable (null: unreadable); "remote_ipv4" lists the
+                                   IPv4 addresses on the VPN tunnels (Tailscale, WireGuard);
+                                   "caps" names what this vworker can do beyond v1 ("remote",
+                                   "sink")
+    vworker status remote          the same, for a REMOTE session (the Mac's "Remote
+                                   connection" switch, 2026-12-07): ssh arriving over a VPN
+                                   tunnel counts as the link, with no Ethernet needed; every
+                                   other rule stands ("remote": true when it did)
+    vworker sink <bytes> [remote]  read up to <bytes> of stdin and throw them away; one JSON line
+                                   {"ok":..,"bytes":..,"secs":..} timed from the first byte to the
+                                   last -- the Mac's measurement of the link it would share
     vworker put <job> <name> <bytes>
                                    exactly <bytes> of stdin -> jobs/<job>/<name> (the RPU slice,
                                    "rpu.bin"); a short or long read, SIGHUP/SIGTERM/SIGINT, or
@@ -27,7 +37,9 @@ Wire protocol v1 (the Mac half lives in engine/helper.py):
                                    so the Mac drops anything an rc file printed before the magic;
                                    x265's stderr on stderr, then a last stderr line
                                    VWORKER {"result":..,"why":..,"frames":..} (+ "code", one of
-                                   REASON_CODES, on a yield or a refusal)
+                                   REASON_CODES, on a yield or a refusal); a spec carrying
+                                   "remote": true is a remote session, judged as status remote
+                                   is, and its watchdog does not ask for Ethernet
                                    exit 0 ok / 75 yielded / 76 disconnected / 77 refused / 1 error
     vworker kill [<job>]           kill that live job (every live job without one) and delete
                                    its job dir (every job dir)
@@ -118,6 +130,8 @@ except ImportError:                    # pragma: no cover
     ctypes = None
 
 PROTOCOL_VERSION = 1
+CAPS = ["remote", "sink"]              # beyond v1: status remote / a remote spec, and sink
+SINK_MAX = 256 << 20                   # the most one sink reads
 
 EXIT_FOR = {"ok": 0, "error": 1, "yielded": 75, "disconnected": 76, "refused": 77}
 STREAM_MAGIC = b"VWHEVC1\n"            # on stdout before the HEVC: the Mac skips shell noise up to it
@@ -504,6 +518,36 @@ def ethernet_links(sys_root):
     except OSError:
         return []
     return [n for n in names if is_wired(sys_root, n)]
+
+
+ARPHRD_NONE = "65534"                  # /sys/class/net/<if>/type of a TUN device (no link layer)
+VPN_PREFIXES = ("tailscale", "wg", "zt", "tun")
+
+
+def is_vpn(sys_root, name):
+    """Is interface `name` a VPN tunnel that is up: Tailscale, WireGuard, ZeroTier or a plain
+    tun? A TUN device by /sys (type 65534), or a VPN's own name for one of another type
+    (ZeroTier's is a tap); never a Wi-Fi interface. Up: not carrier 0, and operstate "up" or
+    "unknown" (a TUN device does not track it)."""
+    if not name or "/" in name or name.startswith("."):
+        return False
+    d = os.path.join(sys_root, "class", "net", name)
+    if not os.path.isdir(d) or _wireless(d):
+        return False
+    if _read(os.path.join(d, "type")) != ARPHRD_NONE and not name.startswith(VPN_PREFIXES):
+        return False
+    if _read(os.path.join(d, "carrier")) == "0":
+        return False
+    return _read(os.path.join(d, "operstate")) in ("up", "unknown")
+
+
+def vpn_links(sys_root):
+    """Names of the VPN tunnels that are up (is_vpn), in name order."""
+    try:
+        names = sorted(os.listdir(os.path.join(sys_root, "class", "net")))
+    except OSError:
+        return []
+    return [n for n in names if is_vpn(sys_root, n)]
 
 
 _IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
@@ -2201,8 +2245,11 @@ def heavy_only(st, cfg):
 
 
 def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self_pid=None,
-                   parent_pid=None, clock=time.monotonic, sleep=time.sleep, rest_clock=None):
-    """The status dict. `exclude_job` is the job an encode is about to claim (its own staged
+                   parent_pid=None, clock=time.monotonic, sleep=time.sleep, rest_clock=None,
+                   remote=False):
+    """The status dict. `remote` (status remote / a remote spec): ssh arriving over a VPN tunnel
+    (is_vpn) is the link, with no Ethernet needed ("remote": true); arriving any other way the
+    Ethernet rule stands as ever. `exclude_job` is the job an encode is about to claim (its own staged
     dir must not read as busy). "game" is a running game -- one at rest for less than
     cfg.rest_min_age still counts as one (RestSeen, on `rest_clock`) --; a resting one
     (scan_games) is only named, as "resting_game", and a game a rest manager is waking up
@@ -2225,10 +2272,13 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
     ac = ac_online(cfg.sys)
     links = ethernet_links(cfg.sys)
     ethernet, eth_why = bool(links), "no Ethernet"
-    if ethernet and ssh_connection:
+    over_vpn = False
+    if ssh_connection and (ethernet or remote):
         via = ssh_arrival_iface(ssh_connection, runner)
-        if via and via not in links:
+        over_vpn = bool(remote and via and is_vpn(cfg.sys, via))
+        if ethernet and via and via not in links and not over_vpn:
             ethernet, eth_why = False, "no Ethernet: ssh arrives on %s" % via
+    link_ok = ethernet or over_vpn
     procs = list_procs(cfg.proc)
     own = own_tree(procs, self_pid, parent_pid)
     scan = games(procs, own)
@@ -2264,7 +2314,7 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
     zstd_ok = _zstd_ok(cfg)
     if not ac:
         code, why = "battery", "on battery"
-    elif not ethernet:
+    elif not link_ok:
         code, why = "no_ethernet", eth_why
     elif game:
         code, why = "game", "game running: %s" % game
@@ -2284,13 +2334,15 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
         code, why = "zstd_missing", "zstd missing: %s" % cfg.zstd
     else:
         code, why = "ready", "ready"
-    ok = bool(ac and ethernet and not game and not waking and not heavy and mem_ok
+    ok = bool(ac and link_ok and not game and not waking and not heavy and mem_ok
               and free >= cfg.min_free_gb and ver and zstd_ok and not busy_jobs)
     return {"ok": ok, "why": why, "code": code, "ac": ac, "ethernet": ethernet, "game": game,
             "resting_game": resting, "heavy": heavy, "free_gb": round(free, 1),
             "mem_available_gb": None if mem is None else _gb_down(mem), "busy": bool(busy_jobs),
             "x265": ver, "version": PROTOCOL_VERSION, "sha256": self_sha256(),
-            "ipv4": wired_ipv4(links, runner), "sleep_block": sleep_answer()}
+            "ipv4": wired_ipv4(links, runner), "remote": over_vpn,
+            "remote_ipv4": wired_ipv4(vpn_links(cfg.sys), runner), "caps": list(CAPS),
+            "sleep_block": sleep_answer()}
 
 
 # ---- x265 argument allow-list ---------------------------------------------------------------
@@ -2401,6 +2453,23 @@ def decode_spec(b64):
     if not isinstance(frames, int) or isinstance(frames, bool) or not 0 < frames <= 10_000_000:
         raise ValueError("frames must be a positive integer")
     return validate_x265_args(spec.get("x265_args")), frames
+
+
+def spec_remote(b64):
+    """Does the spec ask for a REMOTE session ("remote": true, exactly)? False for anything else,
+    an unreadable spec included -- decode_spec judges those."""
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        try:
+            raw = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4))
+        except (binascii.Error, ValueError, TypeError):
+            return False
+    try:
+        spec = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(spec, dict) and spec.get("remote") is True
 
 
 # ---- encode ---------------------------------------------------------------------------------
@@ -2518,6 +2587,7 @@ class EncodeJob:
         self.summary_at = self.error_at = None     # when x265 printed its summary / an error
         self.hung = None                           # (what, output_closed) once we killed it
         self.resting = None                        # the label of a game resting as it started
+        self.remote = False                        # a remote session (spec_remote): no Ethernet asked
         self.scope_argv = None                     # set by prepare: go on in a capped scope
         self.scope_max = None                      # and the MemoryMax it asks for (bytes)
         # the game checks: rest ages (B3) and every resting game this job has seen (its
@@ -2631,7 +2701,8 @@ class EncodeJob:
             t0 = time.monotonic()
             sampler.sample(procs, own, t0)
             gpus.begin(procs, t0)
-            wifi.update(reader, ethernet_links(cfg.sys))
+            if not self.remote:                   # a remote stream comes over its VPN tunnel,
+                wifi.update(reader, ethernet_links(cfg.sys))   # on whatever link that rides
             if self._check_games(procs):          # from the start: a game resting already
                 return
             try:
@@ -2647,12 +2718,13 @@ class EncodeJob:
                 own = own_tree(procs, me, self.ppid0, self._kids())
                 if self._check_games(procs):
                     return
-                links = ethernet_links(cfg.sys)
-                if not links:
-                    return self.abort("disconnected", "Ethernet down")
-                via = wifi.update(reader, links)
-                if via:
-                    return self.abort("yielded", WIFI_WHY % via, "no_ethernet")
+                if not self.remote:               # remote: no Ethernet asked (a lost tunnel
+                    links = ethernet_links(cfg.sys)   # ends the ssh, read as disconnected)
+                    if not links:
+                        return self.abort("disconnected", "Ethernet down")
+                    via = wifi.update(reader, links)
+                    if via:
+                        return self.abort("yielded", WIFI_WHY % via, "no_ethernet")
                 if not ac_online(cfg.sys):
                     return self.abort("yielded", "on battery", "battery")
                 mem = mem_available_gb(cfg.proc)
@@ -2795,6 +2867,7 @@ class EncodeJob:
         except ValueError as e:
             self.owns_dir = self._dir_is_unowned()
             return ("error", "bad spec: %s" % e)
+        self.remote = spec_remote(b64)
         with jobs_lock(self.cfg):
             m = read_marker(self.jobdir)
             if m and m.get("pid") != os.getpid() and marker_alive(m, self.cfg.proc) \
@@ -2806,7 +2879,8 @@ class EncodeJob:
                 if self.stop.is_set():
                     return (self.result, self.why)
                 st = compute_status(self.cfg, self.runner, exclude_job=self.job_id,
-                                    ssh_connection=os.environ.get("SSH_CONNECTION"))
+                                    ssh_connection=os.environ.get("SSH_CONNECTION"),
+                                    remote=self.remote)
                 if self.stop.is_set():
                     return (self.result, self.why)
                 if st["ok"] or not heavy_only(st, self.cfg):
@@ -3203,8 +3277,38 @@ def _fail(why):
 
 # ---- main -----------------------------------------------------------------------------------
 
-USAGE = ("usage: vworker status | put <job_id> <name> <bytes> | encode <job_id> <b64> | "
-         "kill [<job_id>] | sweep")
+USAGE = ("usage: vworker status [remote] | sink <bytes> [remote] | put <job_id> <name> <bytes> | "
+         "encode <job_id> <b64> | kill [<job_id>] | sweep")
+
+
+def cmd_sink(size, stdin=None, clock=time.monotonic):
+    """Up to `size` bytes of stdin (at most SINK_MAX), thrown away as they come; one JSON line
+    {"ok", "bytes", "timed", "secs"}: `timed` bytes arrived over `secs`, from the end of the
+    first read to the end of the last, so the rate is timed / secs with no waiting-for-the-start
+    in it. For the Mac's link check: it writes nothing to disk and runs nothing; a stream that
+    ends early just counts what came."""
+    if not isinstance(size, str) or not _SIZE_RE.fullmatch(size):
+        return _fail("bad size")
+    want = min(int(size), SINK_MAX)
+    src = stdin if stdin is not None else sys.stdin.buffer
+    read = getattr(src, "read1", None) or src.read
+    got, first, t0, t1 = 0, 0, None, None
+    try:
+        while got < want:
+            data = read(min(1 << 20, want - got))
+            if not data:
+                break
+            now = clock()
+            if t0 is None:
+                t0, first = now, len(data)
+            t1 = now
+            got += len(data)
+    except OSError as e:
+        return _fail("sink read failed: %s" % (e.strerror or e))
+    secs = (t1 - t0) if (t0 is not None and t1 is not None) else 0.0
+    print(json.dumps({"ok": True, "bytes": got, "timed": got - first, "secs": round(secs, 4)}),
+          flush=True)
+    return 0
 
 
 _EARLY = []            # stop signals that arrived before a command installed its own handlers
@@ -3237,21 +3341,24 @@ def main(argv=None, cfg=None):
         removed = []
         if cmd != "encode":
             sys.stderr.write("vworker: sweep failed: %s\n" % e)
-    if cmd == "status" and len(argv) == 1:
+    if cmd == "status" and (len(argv) == 1 or (len(argv) == 2 and argv[1] == "remote")):
         if _EARLY:
             return 1
         try:
-            st = compute_status(cfg, ssh_connection=os.environ.get("SSH_CONNECTION"))
+            st = compute_status(cfg, ssh_connection=os.environ.get("SSH_CONNECTION"),
+                                remote=len(argv) == 2)
         except Exception as e:
             st = {"ok": False, "why": "status error: %s" % e, "code": "error", "ac": False,
                   "ethernet": False, "game": None, "resting_game": None, "heavy": None,
                   "free_gb": 0.0, "mem_available_gb": None, "busy": False, "x265": "",
                   "version": PROTOCOL_VERSION, "sha256": self_sha256(), "ipv4": [],
-                  "sleep_block": None}
+                  "remote": False, "remote_ipv4": [], "caps": list(CAPS), "sleep_block": None}
         if _EARLY:
             return 1
         print(json.dumps(st, separators=(",", ":")), flush=True)
         return 0
+    if cmd == "sink" and (len(argv) == 2 or (len(argv) == 3 and argv[2] == "remote")):
+        return cmd_sink(argv[1])
     if cmd == "put" and len(argv) == 4:
         return cmd_put(cfg, argv[1], argv[2], argv[3])
     if cmd == "encode" and len(argv) == 3:

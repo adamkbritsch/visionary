@@ -620,6 +620,7 @@ struct SettingsDTO: Codable {
     var nas_network: String?              // which link big NAS transfers take: "ethernet" (first,
                                           // the default) / "wifi" (first) / "ethernet_only"
     var helper_enabled: Bool?             // a Linux machine on Ethernet shares the remux (default off)
+    var helper_remote: Bool?              // ...and over its VPN (Tailscale) when it's away (default off)
     var helper_host: String?              // its name or IPv4 address ("" = not set up)
     var helper_user: String?              // its ssh login ("" = not set up)
     var helper_key: String?               // the ssh key the Mac signs in with, as saved ("~/...")
@@ -968,7 +969,8 @@ extension HelperSetupDTO {
                             "x265": "x265", "sleep": "Sleep", "helper": "Status"]
     /// The settings whose save checks the helper again, fresh: what it signs in with, and the
     /// Helper switch (its Status row and the Ready line follow it).
-    static let recheckKeys: Set<String> = ["helper_host", "helper_user", "helper_key", "helper_enabled"]
+    static let recheckKeys: Set<String> = ["helper_host", "helper_user", "helper_key", "helper_enabled",
+                                           "helper_remote"]
 
     /// The rows, once the app has an address and login saved. An answer the engine calls not set
     /// up still shows: its sign-in row says which saved field can't be used (or why the check

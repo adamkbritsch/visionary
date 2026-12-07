@@ -1477,9 +1477,8 @@ class FakeAlly:
         return None, kind, kind
 
 
-class AllyHelperScheduler(unittest.TestCase):
-    """The Mac takes segments from the FRONT, the Ally from the BACK; a dropped segment goes back
-    to the Mac; on_segment stays in plan order; pause/abort stop and join the remote worker."""
+class _SchedulerCase(unittest.TestCase):
+    """The helper scheduler's fixtures: a stand-in for the Mac's own encode, the segment dir."""
     N, FPS = 100, "24/1"
 
     def setUp(self):
@@ -1527,6 +1526,11 @@ class AllyHelperScheduler(unittest.TestCase):
 
     def hosts(self):
         return dvcap.read_hosts(self.segdir)
+
+
+class AllyHelperScheduler(_SchedulerCase):
+    """The Mac takes segments from the FRONT, the Ally from the BACK; a dropped segment goes back
+    to the Mac; on_segment stays in plan order; pause/abort stop and join the remote worker."""
 
     def test_the_mac_takes_the_front_and_the_ally_the_back(self):
         self.mac_delay = 0.05
@@ -2072,10 +2076,15 @@ class AllyHelperScheduler(unittest.TestCase):
     def test_a_stop_after_the_helper_finished_keeps_its_segment(self):
         import threading
         stop_now = threading.Event()
+        mac_on_0 = threading.Event()
+        # the pause must land once the Mac has its segment 0, as the test means it: the fake
+        # helper reaching its hook first paused the Mac before it took any (flaky, 2026-12-07)
+        self.mac_hook = lambda i, out, abort, on_frame: mac_on_0.set()
 
         def ally_hook(rec, abort, on_frame):
             with open(rec["part"], "wb") as f:
                 f.write(b"A" * rec["n"])
+            mac_on_0.wait(5)
             stop_now.set()                                  # the pause lands now ...
             saw = _wait_for(abort.is_set, 5)                # ... and reaches this call first
             return (rec["n"], "ok", "ok") if saw else (None, "error", "error")
@@ -2202,3 +2211,63 @@ class AllyHelperScheduler(unittest.TestCase):
         self.assertIn(f"({k} segment", why)
         self.assertEqual([x for x in os.listdir(self.segdir) if "remote" in x or x.endswith(".part")], [])
         self.assertEqual(len(dvcap._LIVE_ENCODERS), 0)
+
+
+class TakebackFromASlowHelper(_SchedulerCase):
+    """2026-12-07: a helper paced to a slow REMOTE link can hold the item's last segment long
+    after the Mac ran out of its own — the Mac takes it back when it would finish it sooner from
+    scratch (TAKEBACK_MARGIN), and keeps it. A helper on the cable (~3x the Mac) never is."""
+
+    def crawling(self, fps):
+        """A hook: the helper reports `fps` and then sits on its segment until it is stopped."""
+        import time
+
+        def hook(rec, abort, on_frame):
+            if on_frame:
+                on_frame(1, fps=fps)
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                if abort.is_set():
+                    return None, "aborted", "aborted"
+                time.sleep(0.01)
+            return None, "error", "error"
+        return hook
+
+    def test_the_mac_takes_back_a_crawling_segment_and_keeps_it(self):
+        import time
+        self.mac_delay = 0.05                       # the Mac: 100 frames in 0.05 s
+        ally = FakeAlly(hook=self.crawling(1.0))     # the helper: 1 fps
+        t0 = time.monotonic()
+        ok, frames, why = self.run_enc(ally, segs=4)
+        self.assertTrue(ok, why)
+        self.assertEqual(frames, 400)
+        self.assertLess(time.monotonic() - t0, 10)  # not the helper's 99 s
+        self.assertEqual([c["i"] for c in ally.calls], [3])       # never handed back to it
+        self.assertEqual(set(self.hosts().values()), {"mac"})
+        self.assertEqual(sorted(self.mac), [0, 1, 2, 3])
+        self.assertEqual(why, "encoded 400 frames in 4 segments")
+        self.assertEqual(_ally_threads(), [])
+
+    def test_a_helper_faster_than_the_mac_is_left_alone(self):
+        import time
+
+        def hook(rec, abort, on_frame):
+            if on_frame:
+                on_frame(10, fps=10000.0)
+            time.sleep(0.3)                         # still well under the Mac's pace for it
+            if abort.is_set():
+                return None, "aborted", "aborted"
+            with open(rec["part"], "wb") as f:
+                f.write(b"A" * rec["n"])
+            if on_frame:
+                on_frame(rec["n"])
+            return rec["n"], "ok", "ok"
+        self.mac_delay = 0.4                        # the Mac: 100 frames in 0.4 s
+        ally = FakeAlly(hook=hook)
+        ok, _frames, why = self.run_enc(ally, segs=4)
+        self.assertTrue(ok, why)
+        self.assertIn("ally", self.hosts().values())
+        self.assertIn("on the helper", why)
+
+    def test_the_rule_itself(self):
+        self.assertEqual(dvcap.TAKEBACK_MARGIN, 1.25)

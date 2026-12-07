@@ -1027,6 +1027,10 @@ HELPER_MAX_FAILURES = 2         # "error"/"disconnected" remote results in one c
                                 # "suspended"/"aborted" are nobody's fault and count for nothing)
 HELPER_COUNTED = ("error", "disconnected")
 HELPER_JOIN_SECONDS = 120       # the remote worker is joined before every return (bounded)
+TAKEBACK_MARGIN = 1.25          # the Mac, with nothing else left, TAKES BACK the helper's segment when
+                                # the helper would still need this much longer than the Mac needs for
+                                # the whole of it (a helper paced to a slow REMOTE link, 2026-12-07) —
+                                # on the cable the helper is ~3x the Mac's speed, so it never fires
 HELPER_RESERVE_SECONDS = 120    # a segment a suspension took off the helper stays the helper's this
                                 # long after the resume (the Mac takes it only if the helper does not
                                 # reclaim it by then, or the moment the helper is unavailable)
@@ -1151,9 +1155,11 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                                             # hosts.json; taken BEFORE cond, never inside it
     stop = threading.Event()
     st = {"finished": 0, "mac": 0, "mac_seg": None, "ally": 0, "ally_seg": None, "ally_done": 0,
-          "ally_fps": None, "ally_t0": 0.0, "reported": 0, "emitted": 0, "closed": False}
+          "ally_fps": None, "ally_t0": 0.0, "ally_take": None, "mac_frames": 0, "mac_secs": 0.0,
+          "reported": 0, "emitted": 0, "closed": False}
     done = [False] * nseg
     reserved = {}                           # i -> when a suspension handed it back to the helper
+    taken = set()                           # segments the Mac took back from a slow helper: its own
     hosts = read_hosts(segdir)
     pending = collections.deque()
     prog_seg_done = on_progress is not None and _takes_kw(on_progress, "seg_done")
@@ -1251,7 +1257,27 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                 reserved.clear()
                 cond.notify_all()
 
-    def remote_one(i):
+    def takeback_due(now):
+        # under cond: with nothing else left for it, would the Mac finish the helper's in-flight
+        # segment sooner from scratch than the helper finishes it (TAKEBACK_MARGIN)? Only once the
+        # Mac's own pace is known from a segment it made in this call
+        j, take = st["ally_seg"], st["ally_take"]
+        if j is None or take is None or take.is_set() or done[j] or j in taken:
+            return False
+        if st["mac_frames"] <= 0 or st["mac_secs"] <= 0:
+            return False
+        a, b = segs[j]
+        n = b - a
+        mine = n / (st["mac_frames"] / st["mac_secs"])
+        elapsed = max(0.0, now - st["ally_t0"])
+        f = st["ally"]
+        rate = st["ally_fps"] or (f / elapsed if f > 0 and elapsed > 0 else 0.0)
+        if rate > 0:
+            return (n - f) / rate > mine * TAKEBACK_MARGIN
+        return elapsed > mine * TAKEBACK_MARGIN     # no progress at all for that long
+
+    def remote_one(i, take=None):
+        # `take`: set when the Mac takes this segment back (takeback_due) — the helper stops it
         a, b = segs[i]
         n = b - a
         sf = seg_files[i]
@@ -1279,7 +1305,7 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                         st["ally_fps"] = float(fps)
                 report()
             got, _why, kind = helper.encode_segment(dec, args, rslice if dv else None, n, part,
-                                                    either, on_frame)
+                                                    _EitherSet(abort, stop, take), on_frame)
         finally:
             _rm(rslice)
         # the helper finished; a stop landing from here on does not throw its verified work away
@@ -1332,13 +1358,18 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                     with cond:
                         if stop.is_set() or not pending:
                             return
-                        i = pending.pop()          # from the BACK; the Mac takes the front
+                        mine = [k for k in pending if k not in taken]
+                        if not mine:
+                            return                 # only what the Mac took back is left
+                        i = mine[-1]               # from the BACK; the Mac takes the front
+                        pending.remove(i)
                         reserved.pop(i, None)
+                        take = threading.Event()
                         st["ally_seg"], st["ally"], st["ally_fps"] = i, 0, None
-                        st["ally_t0"] = time.monotonic()
+                        st["ally_t0"], st["ally_take"] = time.monotonic(), take
                     report()
                     try:
-                        kind = remote_one(i)
+                        kind = remote_one(i, take)
                     except Exception:  # noqa: BLE001 — the Mac takes the segment back
                         kind = "error"
                 finally:
@@ -1351,6 +1382,7 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                         with cond:
                             if st["ally_seg"] == i:
                                 st["ally_seg"], st["ally"], st["ally_fps"] = None, 0, None
+                                st["ally_take"] = None
                             if not done[i]:
                                 if kind == "suspended":
                                     pending.append(i)       # nobody's fault: the helper's again,
@@ -1397,6 +1429,11 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                             pending.appendleft(j)
                         reserved.clear()
                         continue
+                    if takeback_due(now):
+                        # the helper is slower at it than the Mac would be from scratch: stop it
+                        # there; its thread hands the segment back, and it is the Mac's for good
+                        taken.add(st["ally_seg"])
+                        st["ally_take"].set()
                     cond.wait(_IDLE_POLL_SECONDS)  # the helper's segment is running or reserved
                 else:
                     st["mac_seg"], st["mac"] = i, 0
@@ -1435,6 +1472,7 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                     st["mac"] = max(0, min(int(f), _n))
                 report()
             listening = on_progress is not None or on_segments is not None or note is not None
+            t_seg = time.monotonic()                # the Mac's own pace (takeback_due)
             got, why, _tail = _encode_pipe(dec, enc, stmp, abort,
                                            mac_frame if listening else None)
             _rm(rslice)
@@ -1456,6 +1494,8 @@ def _encode_shared(segs, helper, tights, *, dv_video, rpu, out_hevc, cap_mbps, s
                 done[i] = True
                 st["finished"] += n
                 st["mac_seg"], st["mac"] = None, 0
+                st["mac_frames"] += n
+                st["mac_secs"] += time.monotonic() - t_seg
             published(i, "mac")
     finally:
         stop.set()

@@ -23,7 +23,13 @@ User rules this side enforces (the helper polices itself too, independently):
     a helper's .local name resolved to an IPv6 link-local on Wi-Fi at 55 Mbps; its IPv4 over a
     USB Ethernet adapter gives 777 Mbps). Once the helper has reported its own wired IPv4
     addresses (status "ipv4") only those are used — a name that also resolves to the helper's
-    Wi-Fi address can no longer pick that one;
+    Wi-Fi address can no longer pick that one; they are kept on disk too (ADDR_FILE), the
+    fallback when the name stops resolving;
+  - OR, with the Remote connection switch on (helper_remote, default off) and NO wired route —
+    or one nobody answers on — over the helper's VPN tunnel (Tailscale): `status remote` and a
+    remote spec, the stream PACED to remote_cap_mbps of the link `vworker sink` measured
+    (REMOTE_SHARE of it, REMOTE_KEEP_MBPS always left free for a 4K stream). A wired route
+    always wins; switching remote off stops a remote stream within REMOTE_OFF_POLL s;
   - only when the helper's own `vworker status` says ok (mains, Ethernet, no running game (a
     game resting for a minute or more does not count; one waking up does), nothing heavy,
     enough memory and disk, not busy), speaks protocol PROTOCOL_VERSION and runs the SAME x265
@@ -71,6 +77,8 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -106,6 +114,39 @@ REFRESH_SECS = 60               # status_summary's background refresher calls av
 NOTE_TTL = 30                   # a note_segments record older than this no longer reads as live
 SETUP_TTL = 30                  # setup_status's checks are reused this long (fresh=1 runs them again)
 LOGIN_TIMEOUT = 15              # setup's login probe: ssh's 8-s connect plus `vworker status`
+
+# REMOTE CONNECTION (2026-12-07, Settings > Helper > Remote connection: helper_remote, default off).
+# Adam: "make the helper able to help on remote connection as well, but add a toggle for its remote
+# connection", and "limit its connection to a fraction of total current internet connection, so
+# there's enough for me to stream a 4k video". With NO wired route the Mac may reach one of the
+# helper's REMOTE addresses (its VPN tunnel's: Tailscale) through a tunnel interface; the worker is
+# then asked `status remote` (its Ethernet rule gives way to the tunnel, every other rule stands)
+# and the encode spec carries "remote": true. The link is measured with `vworker sink` (at most
+# every REMOTE_PROBE_TTL s) and the stream is PACED to remote_cap_mbps of it. A wired route always
+# wins: remote is only ever the fallback.
+REMOTE_SHARE = 0.5              # at most this share of the measured link...
+REMOTE_KEEP_MBPS = 60           # ...and never more than leaves this much free: a 4K stream
+                                #   (Visionary's own 4K masters peak at 57.5 Mbps)
+REMOTE_MIN_MBPS = 10            # less than this left to the helper: it does not help remotely
+REMOTE_PROBE_TTL = 1200         # s a link measurement stands
+PROBE_FIRST_BYTES = 2 << 20     # the first sink burst (the connection warms up on it)...
+PROBE_MAX_BYTES = 48 << 20      # ...then one sized to PROBE_SECS at that rate, up to this much
+PROBE_SECS = 2.0
+PROBE_TIMEOUT = 30
+PEER_TTL = 300                  # s a Tailscale peer lookup is reused
+WIRED_SILENT_TTL = 300          # s a wired route nobody answered on sits out (remote on)
+REMOTE_OFF_POLL = 2.0           # s between looks at the switch during a remote stream
+TUNNEL_PREFIXES = ("utun", "ipsec", "ppp", "tun", "wg", "zt")   # this Mac's VPN interfaces
+TAILSCALE_CLIS = ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                  "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale")
+_TAILSCALE_NET = ipaddress.IPv4Network("100.64.0.0/10")   # where Tailscale numbers its peers
+# The helper's last known addresses ("user@host" -> {"ipv4": wired, "remote_ipv4": tunnel}), kept
+# across relaunches: mDNS can stop answering for a .local name while the helper sits on its cable
+# (live 2026-12-07: "cannot resolve bazzite.local" with the Ally docked at 192.168.1.133). Under
+# tests a temp file, never the real one.
+ADDR_FILE = (os.path.join(tempfile.gettempdir(), "visionary-test-helper-addrs.json")
+             if "unittest" in sys.modules else
+             os.path.expanduser("~/.topaz-pipeline/helper_addrs.json"))
 
 KINDS = ("ok", "yielded", "disconnected", "refused", "error", "aborted", "suspended")
 _EXIT_KIND = {75: "yielded", 76: "disconnected", 255: "disconnected", 77: "refused"}
@@ -427,11 +468,13 @@ def _route_verdict(host: str, ip: str, run, links) -> tuple:
     return True, f"wired via {iface} ({ip})", ip, iface, "wired"
 
 
-def wired_route_ok(host: str, *, run=None, resolve=None, prefer=None) -> tuple:
+def wired_route_ok(host: str, *, run=None, resolve=None, prefer=None, fallback=None) -> tuple:
     """(ok, why, ip, iface, code): the Mac reaches `host`'s IPv4 `ip` over a wired interface
     `iface` (_route_verdict). `prefer` = the IPv4s the helper itself reported as wired: when it
     holds any, ONLY those are tried (in order, the first wired one wins) and the name is not
-    resolved at all; otherwise the name's first IPv4. `code` is the verdict as one word
+    resolved at all; otherwise the name's first IPv4 — or, when the name does not resolve, the
+    `fallback` IPv4s (the helper's last known wired ones, kept on disk: mDNS can stop answering
+    for a .local name while the helper sits on its cable). `code` is the verdict as one word
     ("wired", "wifi", "not_wired", "unreachable", "route_check") — what status_summary
     classifies on; `why` (which names the host) is for logs and the tooltip only. Never cached:
     it is a few milliseconds, and a cached verdict could outlive a pulled cable. The ssh then
@@ -441,9 +484,13 @@ def wired_route_ok(host: str, *, run=None, resolve=None, prefer=None) -> tuple:
         ips = [ip for ip in (prefer or ()) if isinstance(ip, str) and ip]
         if not ips:
             ip = (resolve or _resolve_ipv4)(host)
-            if not ip:
-                return False, f"cannot resolve {host} to an IPv4 address", None, None, "unreachable"
-            ips = [ip]
+            if ip:
+                ips = [ip]
+            else:
+                ips = [a for a in (fallback or ()) if isinstance(a, str) and a]
+                if not ips:
+                    return (False, f"cannot resolve {host} to an IPv4 address", None, None,
+                            "unreachable")
         links = _mac_links(run)
         first = None
         for ip in ips:
@@ -458,11 +505,11 @@ def wired_route_ok(host: str, *, run=None, resolve=None, prefer=None) -> tuple:
 
 # ---- the helper's own wired addresses --------------------------------------------------------
 
-def reported_ipv4(s):
+def reported_ipv4(s, key: str = "ipv4"):
     """PURE. The IPv4 addresses a status answer says the helper's WIRED interfaces carry
     ("ipv4", in its order, duplicates and junk dropped), or None when it sends no such list (an
-    older vworker). [] = it reported none."""
-    v = s.get("ipv4") if isinstance(s, dict) else None
+    older vworker). [] = it reported none. key="remote_ipv4": its VPN tunnels' instead."""
+    v = s.get(key) if isinstance(s, dict) else None
     if not isinstance(v, list):
         return None
     out = []
@@ -477,6 +524,123 @@ def reported_ipv4(s):
             continue
         out.append(a)
     return out
+
+
+# ---- the remote connection ------------------------------------------------------------------
+
+def remote_cap_mbps(capacity_mbps) -> float:
+    """PURE. What a remote helper may use of a link measured at `capacity_mbps`: at most
+    REMOTE_SHARE of it, and never more than leaves REMOTE_KEEP_MBPS free (a 4K stream); 0.0 when
+    that comes to less than REMOTE_MIN_MBPS — it then does not help remotely at all."""
+    try:
+        c = float(capacity_mbps or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    cap = min(c * REMOTE_SHARE, c - REMOTE_KEEP_MBPS)
+    return round(cap, 1) if cap >= REMOTE_MIN_MBPS else 0.0
+
+
+def is_tunnel(iface) -> bool:
+    """PURE. Is this Mac interface a VPN tunnel (utun: Tailscale, WireGuard; ipsec, ppp)?"""
+    return isinstance(iface, str) and iface.startswith(TUNNEL_PREFIXES)
+
+
+def link_name(ip, iface) -> str:
+    """PURE. How the UI names a remote route: "Tailscale" for an address in its 100.64/10 range,
+    else the tunnel interface."""
+    try:
+        if ipaddress.IPv4Address(str(ip)) in _TAILSCALE_NET:
+            return "Tailscale"
+    except ValueError:
+        pass
+    return str(iface or "a VPN")
+
+
+def remote_route_ok(ips, *, run=None) -> tuple:
+    """(ok, why, ip, iface, code) over the helper's REMOTE addresses: the first one this Mac
+    reaches through a tunnel interface (is_tunnel) — never over the LAN, where the wired check
+    rules. code "remote", or "unreachable" when none does. Never raises."""
+    try:
+        run = run or _run
+        tried = []
+        for ip in ips or ():
+            rc, out, _err = run([ROUTE, "-n", "get", str(ip)], CMD_TIMEOUT)
+            iface = parse_route_interface(out) if rc == 0 else None
+            if is_tunnel(iface):
+                return True, f"remote via {iface} ({ip})", str(ip), iface, "remote"
+            tried.append(f"{ip} ({iface or 'no route'})")
+        return (False, "no tunnel route to the helper" + (f": {', '.join(tried)}" if tried else ""),
+                None, None, "unreachable")
+    except Exception as e:  # noqa: BLE001
+        return False, f"remote route check failed: {e}", None, None, "route_check"
+
+
+def tailscale_peer_ips(host, *, run=None, clis=None) -> list:
+    """The Tailscale IPv4s of the ONE online peer named like the helper's `host`: its machine
+    name, or its DNS name's first label, equal to the host's first label or holding it as a
+    dash-separated word ("ally-bazzite" for "bazzite.local"). [] with no Tailscale CLI, no match,
+    or more than one. A wrong match only fails to connect: ssh checks the host key under the
+    configured name (HostKeyAlias). Never raises."""
+    short = str(host or "").split(".")[0].lower()
+    if not short or re.fullmatch(r"[\d:]+", short):
+        return []                               # an IP address names no Tailscale peer
+    run = run or _run
+    try:
+        for cli in (clis if clis is not None else TAILSCALE_CLIS):
+            if not os.path.exists(cli):
+                continue
+            rc, out, _err = run([cli, "status", "--json"], CMD_TIMEOUT)
+            if rc != 0:
+                continue
+            peers = (json.loads(out or "{}") or {}).get("Peer") or {}
+            hits = []
+            for p in peers.values():
+                if not isinstance(p, dict) or p.get("Online") is False:
+                    continue
+                names = {str(p.get("HostName") or "").lower(),
+                         str(p.get("DNSName") or "").split(".")[0].lower()} - {""}
+                if short in names or any(short in n.split("-") for n in names):
+                    v4 = [a for a in (p.get("TailscaleIPs") or [])
+                          if isinstance(a, str) and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", a)]
+                    if v4:
+                        hits.append(v4)
+            return hits[0] if len(hits) == 1 else []
+    except Exception:  # noqa: BLE001 — no peer list is just no remote address
+        return []
+    return []
+
+
+def _paced_copy(src, dst, rate_bps, *, clock=time.monotonic, sleep=time.sleep,
+                chunk=1 << 16) -> int:
+    """Copy `src` into `dst` no faster than `rate_bps` BYTES a second (a remote helper's share of
+    its link), then close both. No credit builds up while the source is slower than the pace, so
+    it never bursts above it. Ends quietly when either side breaks (the pipe was killed); the
+    bytes copied are returned."""
+    read = getattr(src, "read1", None) or src.read
+    due, sent = clock(), 0
+    try:
+        while True:
+            data = read(chunk)
+            if not data:
+                break
+            now = clock()
+            if due > now:
+                sleep(due - now)
+            else:
+                due = now                       # idle time earns no burst
+            dst.write(data)
+            dst.flush()
+            sent += len(data)
+            due += len(data) / float(rate_bps)
+    except (OSError, ValueError):
+        pass
+    finally:
+        for f in (dst, src):
+            try:
+                f.close()
+            except (OSError, ValueError):
+                pass
+    return sent
 
 
 # ---- this Mac's x265 -------------------------------------------------------------------------
@@ -577,6 +741,13 @@ _VERDICT: dict = {}              # (host, user, key) -> the refresher's last {"o
 _LAST_ROUTE: dict = {}           # (host, user, key) -> (ip, iface) of the last wired-route verdict
 _WIRED_IPS: dict = {}            # (host, user, key) -> the IPv4s the helper last reported as wired
                                  #   (status "ipv4"); the route check uses only these once known
+_LINK: dict = {}                 # (host, user, key) -> {"t", "ip", "capacity", "cap"}: the remote
+                                 #   link's last measurement (Mbps) and its pace (remote_cap_mbps)
+_PEERS: dict = {}                # host -> (monotonic, tailscale_peer_ips): reused PEER_TTL s
+_SILENT: dict = {}               # (host, user, key) -> when the wired route last got no answer
+                                 #   (remote on: that route sits out WIRED_SILENT_TTL s)
+_ADDRS: dict = {}                # ADDR_FILE's contents once read ("user@host" -> {"ipv4", ...})
+_ADDRS_READ = [False]
 _SETUP: dict = {"t": 0.0, "res": None, "jobs": None}   # setup_status's last result
 _SETUP_LOCK = threading.Lock()   # one setup check at a time (it runs an ssh: never under _STATE_LOCK)
 
@@ -595,7 +766,17 @@ def reset_state() -> None:
         _VERDICT.clear()
         _LAST_ROUTE.clear()
         _WIRED_IPS.clear()
+        _LINK.clear()
+        _PEERS.clear()
+        _SILENT.clear()
+        _ADDRS.clear()
+        _ADDRS_READ[0] = False
         _SETUP.update(t=0.0, res=None, jobs=None)
+    if "unittest" in sys.modules:       # a test's remembered addresses never reach the next test
+        try:
+            os.remove(ADDR_FILE)
+        except OSError:
+            pass
 
 
 def _settings():
@@ -627,19 +808,85 @@ def _enabled_setting() -> bool:
         return False
 
 
+def _remote_setting() -> bool:
+    """Settings > Helper > Remote connection (helper_remote): off unless clearly switched on."""
+    try:
+        st = _settings()
+        return st._valid_helper_enabled(st.get_settings().get("helper_remote", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _known_ipv4(hid) -> list:
     """The helper's last reported wired IPv4s ([] while none are known)."""
     with _STATE_LOCK:
         return list(_WIRED_IPS.get(hid) or ())
 
 
-def _learn_ipv4(hid, s) -> None:
+def _addr_key(hid) -> str:
+    host, user = hid[0], hid[1]
+    return f"{user}@{host}"
+
+
+def _addrs_locked() -> dict:
+    """ADDR_FILE's contents, read once (caller holds _STATE_LOCK)."""
+    if not _ADDRS_READ[0]:
+        try:
+            with open(ADDR_FILE) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = {}
+        _ADDRS.clear()
+        _ADDRS.update(d if isinstance(d, dict) else {})
+        _ADDRS_READ[0] = True
+    return _ADDRS
+
+
+def stored_addrs(hid, key: str) -> list:
+    """The helper's addresses kept on disk under `key` ("ipv4": its last wired ones,
+    "remote_ipv4": its tunnel's), [] while none are."""
+    with _STATE_LOCK:
+        v = (_addrs_locked().get(_addr_key(hid)) or {}).get(key)
+    return [a for a in v if isinstance(a, str) and a] if isinstance(v, list) else []
+
+
+def _store_addrs(hid, key: str, ips: list) -> None:
+    """Keep `ips` under `key` for this helper in ADDR_FILE (atomic; a write that fails only
+    loses the memory, never anything else)."""
+    with _STATE_LOCK:
+        d = _addrs_locked()
+        e = dict(d.get(_addr_key(hid)) or {})
+        if e.get(key) == ips:
+            return
+        e[key] = list(ips)
+        d[_addr_key(hid)] = e
+        text = json.dumps(d, indent=1, sort_keys=True)
+    try:
+        os.makedirs(os.path.dirname(ADDR_FILE), exist_ok=True)
+        tmp = ADDR_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, ADDR_FILE)
+    except OSError:
+        pass
+
+
+def _learn_ipv4(hid, s, wired: bool = True) -> None:
     """Remember the wired IPv4s a status answer reports (an answer without the list changes
-    nothing: an older vworker)."""
+    nothing: an older vworker) — in memory, and on disk for the next relaunch — and the
+    addresses of its VPN tunnels. Over a REMOTE route the wired ones are not trusted (they may
+    be a far network's): they go to disk only, as the fallback the next wired check tries when
+    the name does not resolve — so a helper reached over its tunnel while it sits on this very
+    network finds its cable again, and one that is away costs one unanswered probe."""
     ips = reported_ipv4(s)
-    if ips is not None:
+    if wired and ips is not None:
         with _STATE_LOCK:
             _WIRED_IPS[hid] = ips
+    if ips:
+        _store_addrs(hid, "ipv4", ips)
+    rips = reported_ipv4(s, "remote_ipv4")
+    if rips:
+        _store_addrs(hid, "remote_ipv4", rips)
 
 
 def _forget_ipv4(hid) -> None:
@@ -682,27 +929,38 @@ class Helper:
     wired_route_ok; `local_x265()` -> this Mac's x265 version token."""
 
     def __init__(self, host: str, user: str, key: str, *, argv=None, enabled=None,
-                 route_ok=None, clock=None, local_x265=None):
+                 route_ok=None, clock=None, local_x265=None, remote=None, remote_route=None,
+                 peer_ips=None, probe=None):
         self.host, self.user, self.key = host, user, key
         self._argv = argv
         self._enabled = enabled or _enabled_setting
         self._route_ok = route_ok or wired_route_ok
         self._local_x265 = local_x265 or local_x265_version
         self._clock = clock or time.monotonic
+        self._remote_on = remote or _remote_setting       # the Remote connection switch
+        self._remote_route = remote_route or remote_route_ok
+        self._peer_ips = peer_ips or tailscale_peer_ips
+        self._probe = probe                      # tests: the link's Mbps without a sink
         self._id = (host, user, key)
-        self._route = None                       # (ip, iface) of the last wired verdict
+        self._route = None                       # (ip, iface) of the last checked route
+        self._link = "wired"                     # ...and how it reaches the helper: "wired"|"remote"
         self._codes = {}                         # job -> the "code" of its VWORKER line
         self._last_err = (None, "")              # (rc, ssh's stderr) of the last status probe
 
     def argv(self, *remote, shared=False):
-        """The ssh command for `vworker <remote...>` over the last wired route (None: no
-        route). `shared` only for the status probe (ssh_argv)."""
+        """The ssh command for `vworker <remote...>` over the last checked route (None: no
+        route). Over a REMOTE route `status` and `sink` say so ("remote": the worker's Ethernet
+        rule gives way to its tunnel); an encode says it in its spec. `shared` only for the
+        status probe (ssh_argv)."""
         if self._route is None:
             return None
+        args = list(remote)
+        if self._link == "remote" and args and args[0] in ("status", "sink"):
+            args.append("remote")
         if self._argv is not None:
-            return self._argv(*remote)
+            return self._argv(*args)
         ip, iface = self._route
-        return ssh_argv(self.host, self.user, self.key, ip, iface, *remote, shared=shared)
+        return ssh_argv(self.host, self.user, self.key, ip, iface, *args, shared=shared)
 
     # -- availability --------------------------------------------------------------------------
 
@@ -713,13 +971,24 @@ class Helper:
 
     def _check_route(self) -> tuple:
         """check_route's (ok, why) plus the verdict's reason code (wired_route_ok's; a route_ok
-        that names none reads "wired" / "unreachable")."""
+        that names none reads "wired" / "unreachable"). With no wired route and the Remote
+        connection switch on, the helper's REMOTE route (_check_remote) — code "remote"; a wired
+        route always wins. A failed remote check leaves the wired verdict's words."""
         known = _known_ipv4(self._id)            # the helper's own wired IPv4s, once reported
+        kw = {}
+        if known and dvcap._takes_kw(self._route_ok, "prefer"):
+            kw["prefer"] = known
+        elif not known and dvcap._takes_kw(self._route_ok, "fallback"):
+            kw["fallback"] = stored_addrs(self._id, "ipv4")   # its last wired ones, from disk
+        remote = self._remote_wanted()
+        with _STATE_LOCK:
+            hushed = _SILENT.get(self._id)
+        silent = remote and hushed is not None and self._clock() - hushed < WIRED_SILENT_TTL
         try:
-            if known and dvcap._takes_kw(self._route_ok, "prefer"):
-                r = tuple(self._route_ok(self.host, prefer=known))
+            if silent:
+                r = (False, "no answer over the cable lately", None, None, "unreachable")
             else:
-                r = tuple(self._route_ok(self.host))
+                r = tuple(self._route_ok(self.host, **kw))
             ok, why = bool(r[0]), str(r[1])
             ip, iface = (r[2], r[3]) if len(r) >= 4 else (None, None)
             code = r[4] if len(r) >= 5 and isinstance(r[4], str) else ""
@@ -733,13 +1002,51 @@ class Helper:
             ok, why = False, f"{ip} is not one of the helper's wired addresses ({', '.join(known)})"
             code = "not_wired"
         code = "wired" if ok else (code if code and code != "wired" else "unreachable")
+        link = "wired"
+        if not ok and remote:
+            rok, rwhy, rip, riface, _rcode = self._check_remote()
+            if rok and rip and riface:
+                ok, why, ip, iface, code, link = True, rwhy, rip, riface, "remote", "remote"
         self._route = (str(ip), str(iface)) if ok else None
+        self._link = link
         with _STATE_LOCK:                       # status_summary's tooltip: "<host> · <ip> over Ethernet"
             if ok:
-                _LAST_ROUTE[self._id] = self._route
+                _LAST_ROUTE[self._id] = (str(ip), str(iface), link)
             else:
                 _LAST_ROUTE.pop(self._id, None)
         return ok, why, code
+
+    def _remote_wanted(self) -> bool:
+        try:
+            return bool(self._remote_on())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _check_remote(self) -> tuple:
+        """remote_route_ok over the helper's remote addresses: the ones it reported itself (its
+        tunnel's, kept on disk), then a Tailscale peer named like it (looked up at most every
+        PEER_TTL s). Never raises."""
+        try:
+            ips = stored_addrs(self._id, "remote_ipv4")
+            now = self._clock()
+            with _STATE_LOCK:
+                hit = _PEERS.get(self.host)
+            if hit is None or now - hit[0] >= PEER_TTL:
+                try:
+                    found = list(self._peer_ips(self.host) or [])
+                except Exception:  # noqa: BLE001
+                    found = []
+                hit = (now, found)
+                with _STATE_LOCK:
+                    _PEERS[self.host] = hit
+            cands = ips + [a for a in hit[1] if a not in ips]
+            if not cands:
+                return False, "no remote address known for the helper", None, None, "unreachable"
+            r = tuple(self._remote_route(cands))
+            return (bool(r[0]), str(r[1]), r[2] if len(r) > 2 else None,
+                    r[3] if len(r) > 3 else None, r[4] if len(r) > 4 else "")
+        except Exception as e:  # noqa: BLE001
+            return False, f"remote check failed: {e}", None, None, "route_check"
 
     def status(self):
         """The helper's `vworker status` JSON (its last JSON line), or None (ssh's stderr kept
@@ -759,14 +1066,76 @@ class Helper:
             return None
         s = _last_json(out)
         if isinstance(s, dict):
-            _learn_ipv4(self._id, s)
+            _learn_ipv4(self._id, s, wired=self._link == "wired")
         return s
 
     def _off_list(self) -> bool:
         """The last checked route's address is not one the helper reports as wired — the first
-        contact's resolved address (the helper's Wi-Fi, say), before its list was known."""
+        contact's resolved address (the helper's Wi-Fi, say), before its list was known. A
+        remote route's address never is one, and is never off the list."""
+        if self._link == "remote":
+            return False
         known = _known_ipv4(self._id)
         return bool(known) and self._route is not None and self._route[0] not in known
+
+    def _old_worker(self) -> bool:
+        """The last status probe was a REMOTE one that a vworker without "remote" refused with
+        its usage line (it predates remote help: install it again from Setup)."""
+        rc, err = self._last_err
+        return (self._link == "remote" and rc not in (None, 0)
+                and "usage: vworker status" in (err or "") and "[remote]" not in (err or ""))
+
+    def _remote_ready(self, now) -> tuple:
+        """(ok, why, code) for a REMOTE route the helper said ready on: its link measured (at most
+        every REMOTE_PROBE_TTL s, or again for another address) and paced to remote_cap_mbps;
+        "slow_link" when that leaves the helper too little (or nothing could be measured)."""
+        with _STATE_LOCK:
+            m = dict(_LINK.get(self._id) or {})
+        ip = self._route[0] if self._route else None
+        if not m or now - m.get("t", 0.0) >= REMOTE_PROBE_TTL or m.get("ip") != ip:
+            capacity = self._measure_link()
+            m = {"t": now, "ip": ip, "capacity": capacity, "cap": remote_cap_mbps(capacity)}
+            with _STATE_LOCK:
+                _LINK[self._id] = m
+        if not m["capacity"]:
+            return False, "couldn't measure the remote link", "slow_link"
+        if m["cap"] <= 0:
+            return (False, f"the remote link is too slow to share: {m['capacity']:.0f} Mbps "
+                           f"measured, {REMOTE_KEEP_MBPS} kept free for a 4K stream", "slow_link")
+        return (True, f"ready over the remote link: up to {m['cap']:.0f} of "
+                      f"{m['capacity']:.0f} Mbps", "ready")
+
+    def _measure_link(self) -> float:
+        """The remote link's speed in Mbps by `vworker sink`: a PROBE_FIRST_BYTES burst, then
+        one sized to PROBE_SECS at that rate (up to PROBE_MAX_BYTES); timed by the helper from
+        its first byte to its last. 0.0 when it can't be told. Never raises."""
+        if self._probe is not None:
+            try:
+                return float(self._probe() or 0.0)
+            except Exception:  # noqa: BLE001
+                return 0.0
+        size, rate = PROBE_FIRST_BYTES, 0.0
+        for _attempt in range(2):
+            cmd = self.argv("sink", str(size))
+            if cmd is None:
+                return rate
+            try:
+                r = subprocess.run(cmd, input=os.urandom(size), capture_output=True,
+                                   timeout=PROBE_TIMEOUT)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return rate
+            ans = _last_json(r.stdout.decode("utf-8", "replace")) if r.returncode == 0 else None
+            timed = ans.get("timed") if isinstance(ans, dict) else None
+            secs = ans.get("secs") if isinstance(ans, dict) else None
+            if not (isinstance(timed, int) and timed > 0
+                    and isinstance(secs, (int, float)) and secs > 0):
+                return rate
+            rate = round(timed * 8 / float(secs) / 1e6, 1)
+            nxt = int(min(PROBE_MAX_BYTES, rate * 1e6 / 8 * PROBE_SECS))
+            if nxt <= size * 2:
+                break
+            size = nxt
+        return rate
 
     def _judge(self, s: dict) -> tuple:
         """(ok, why, code) of one status answer: protocol PROTOCOL_VERSION, the helper's own ok
@@ -821,8 +1190,9 @@ class Helper:
                     # another lane of THIS process has the helper: its own job would only read as
                     # busy, and that answer must not be probed for or cached for anyone
                     return False, "busy: another remux is using the helper", "busy"
-                if st.get("res") is not None and now - st.get("t", 0.0) < AVAIL_TTL:
-                    return st["res"]
+                if (st.get("res") is not None and now - st.get("t", 0.0) < AVAIL_TTL
+                        and st.get("link", "wired") == self._link):
+                    return st["res"]                 # (a verdict is the route's: wired or remote)
             s = self.status()
             if s is not None and self._off_list():
                 # the answer came over an address the helper does not list as wired: check the
@@ -831,16 +1201,35 @@ class Helper:
                 if not ok:
                     return False, why, code
                 s = self.status()
-            if s is None:
+            if s is None and self._link == "wired":
                 _forget_ipv4(self._id)
+                if self._remote_wanted():
+                    # the cable routes to its address but nobody answers there: the helper is
+                    # away (its LAN address still routes over this Mac's cable). Its remote route
+                    # instead — and the wired one sits out WIRED_SILENT_TTL, so the encode's own
+                    # route check agrees with this one
+                    with _STATE_LOCK:
+                        _SILENT[self._id] = self._clock()
+                    rok, _rwhy, _rcode = self._check_route()
+                    if rok and self._link == "remote":
+                        s = self.status()
+            elif s is not None and self._link == "wired":
+                with _STATE_LOCK:
+                    _SILENT.pop(self._id, None)      # it answers on the cable again
+            if s is None and self._old_worker():
+                res, keep = (False, "the helper's worker predates the remote connection · install "
+                                    "it again from Settings > Setup > Helper", "mismatch"), True
+            elif s is None:
                 res, keep = (False, _no_answer_why(self.host, *self._last_err), "unreachable"), True
             else:
                 res = self._judge(s)
+                if res[0] and self._link == "remote":
+                    res = self._remote_ready(self._clock())
                 keep = not (s.get("busy") is True or heavy_only(s))
             if keep:
                 with _STATE_LOCK:
                     st = _AVAIL.setdefault(self._id, {})
-                    st["res"], st["t"] = res, self._clock()
+                    st["res"], st["t"], st["link"] = res, self._clock(), self._link
             return res
         except Exception as e:  # noqa: BLE001
             return False, f"helper check failed: {e}", "error"
@@ -965,9 +1354,10 @@ class Helper:
                     self.kill_job(job)          # it answered, but not with the whole slice
                 return None, why, kind
             handed = True
-        payload = base64.b64encode(json.dumps({"x265_args": [str(a) for a in x265_args],
-                                               "frames": frames},
-                                              separators=(",", ":")).encode()).decode("ascii")
+        spec = {"x265_args": [str(a) for a in x265_args], "frames": frames}
+        if self._link == "remote":
+            spec["remote"] = True               # the worker judges it as `status remote` does
+        payload = base64.b64encode(json.dumps(spec, separators=(",", ":")).encode()).decode("ascii")
         got, reason, kind, started, answered = self._stream(dec_cmd, payload, job, frames,
                                                             out_part, abort, on_frame)
         if kind != "ok" and not answered and (handed or started):
@@ -1050,13 +1440,21 @@ class Helper:
         timer lands after it ended — that segment is done and is kept."""
         procs, out, pipe = [], None, None
         aborted, stalled, done = threading.Event(), threading.Event(), threading.Event()
+        abort_why = ["aborted"]              # the words of an abort (the remote switch says why)
         tail, final, registered = [], None, False
         seen = [time.monotonic(), -1]        # the last sign of progress: [when, out_part's size]
         framer, pump = None, None
         pass_fps = on_frame is not None and dvcap._takes_kw(on_frame, "fps")
         cmd = self.argv("encode", job, payload)
         if cmd is None:                      # "unsent": encode_segment reads it as "refused"
-            return None, "not sent: no checked wired route", "unsent", False, False
+            return None, "not sent: no checked route", "unsent", False, False
+        pace = None                          # bytes/s: a REMOTE stream keeps to its share
+        if self._link == "remote":
+            with _STATE_LOCK:
+                cap = (_LINK.get(self._id) or {}).get("cap") or 0.0
+            if cap <= 0:
+                return None, "not sent: the remote link has no measured share", "unsent", False, False
+            pace = cap * 1e6 / 8
         try:
             try:
                 out = open(out_part, "wb")
@@ -1068,10 +1466,15 @@ class Helper:
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 procs.append(zst)
                 dec.stdout.close()
-                ssh = subprocess.Popen(cmd, stdin=zst.stdout, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE)
+                ssh = subprocess.Popen(cmd, stdin=(subprocess.PIPE if pace else zst.stdout),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 procs.append(ssh)
-                zst.stdout.close()
+                if pace:
+                    # the paced relay owns zstd's output now: it closes both ends when done
+                    threading.Thread(target=_paced_copy, args=(zst.stdout, ssh.stdin, pace),
+                                     name="helper-pace", daemon=True).start()
+                else:
+                    zst.stdout.close()
             except (OSError, ValueError, subprocess.SubprocessError) as e:
                 return None, f"could not start the helper pipe: {e}", "error", False, False
             pipe = _RemotePipe((dec, zst, ssh))
@@ -1099,12 +1502,22 @@ class Helper:
             def watch():
                 # an abort must land even while nothing arrives (a stalled link); and a stream
                 # with no progress line and no HEVC growth for STALL_SECS is a dead link — the
-                # helper's own stall timer is the other half of this safety net
+                # helper's own stall timer is the other half of this safety net. A REMOTE stream
+                # also stops within REMOTE_OFF_POLL s of the Remote connection switch going off:
+                # its segment goes back to the Mac (an abort: nothing counted, no cooldown)
+                polled = time.monotonic()
                 while not done.wait(0.2):
                     if abort is not None and abort.is_set():
                         aborted.set()
                         pipe.kill()
                         return
+                    if pace and time.monotonic() - polled >= REMOTE_OFF_POLL:
+                        polled = time.monotonic()
+                        if not self._remote_wanted():
+                            abort_why[0] = "aborted: the remote connection was switched off"
+                            aborted.set()
+                            pipe.kill()
+                            return
                     try:
                         size = os.fstat(out.fileno()).st_size
                     except (OSError, ValueError):
@@ -1155,7 +1568,7 @@ class Helper:
             except Exception as e:  # noqa: BLE001 — a callback or pipe failure is an error result
                 answered = final is not None
                 if aborted.is_set():
-                    return None, "aborted", "aborted", True, answered
+                    return None, abort_why[0], "aborted", True, answered
                 if pipe.suspended.is_set():
                     return None, _SUSPENDED_WHY, "suspended", True, answered
                 return None, f"helper pipe error: {e}", "error", True, answered
@@ -1196,7 +1609,7 @@ class Helper:
         if res[2] == "ok":
             return res + (True, answered)    # finished and verified before any stop landed
         if aborted.is_set():
-            return None, "aborted", "aborted", True, answered
+            return None, abort_why[0], "aborted", True, answered
         if rc != 0 and pipe.suspended.is_set():
             return None, _SUSPENDED_WHY, "suspended", True, answered
         if rc != 0 and stalled.is_set():
@@ -1394,6 +1807,7 @@ _LINES = {                       # reason code -> (state, the words after the do
     "low_disk": ("paused", "it's low on disk space"),
     "wifi": ("off", "the Mac is on Wi-Fi"),
     "no_ethernet": ("off", "it's not on Ethernet"),
+    "slow_link": ("paused", "the remote link is too slow to share"),
     "battery": ("off", "it's on battery"),
     "switched_off": ("off", "switched off"),
 }
@@ -1447,10 +1861,21 @@ def status_summary() -> dict:
             verdict = dict(_VERDICT.get(hid) or {})
             av = dict(_AVAIL.get(hid) or {})
             route = _LAST_ROUTE.get(hid)
-        wired = f"{host} · {route[0]} over Ethernet" if route else host
+            measured = dict(_LINK.get(hid) or {})
+        remote = bool(route) and len(route) > 2 and route[2] == "remote"
+        via = link_name(route[0], route[1]) if remote else ""
+        if remote:
+            cap, capacity = measured.get("cap"), measured.get("capacity")
+            share = f" · up to {cap:.0f} of {capacity:.0f} Mbps" if cap and capacity else ""
+            wired = f"{host} · {route[0]} over {via}{share}"
+        else:
+            wired = f"{host} · {route[0]} over Ethernet" if route else host
+
+        def over(detail):                       # "over Tailscale · ..." on a remote route
+            return " · ".join(p for p in (f"over {via}" if remote else "", detail) if p)
         if live:
             info = note[1] if note and now - note[0] < NOTE_TTL else None
-            return line("connected", connected_detail(info), wired)
+            return line("connected", over(connected_detail(info)), wired)
         if now < av.get("cool", 0.0):
             state, detail = summarize_verdict(False, "cooling", av.get("cool_code", ""))
             return line(state, detail, wired if route else f"{host} · {av.get('cool_why', '')}")
@@ -1459,7 +1884,7 @@ def status_summary() -> dict:
         state, detail = summarize_verdict(verdict.get("ok"), verdict.get("code", ""),
                                           av.get("cool_code", ""))
         if state in ("ready", "paused"):
-            return line(state, detail, wired)
+            return line(state, over(detail) if state == "ready" else detail, wired)
         why = verdict.get("why", "")
         return line(state, detail, f"{host} · {why}" if why else host)
     except Exception:  # noqa: BLE001
@@ -1637,7 +2062,8 @@ def _setup_compute(run, mac_x265) -> dict:
     if status is not None:
         _learn_ipv4(hid, status)        # the first contact may tell the remux its wired address
         out["helper_x265"] = str(status.get("x265") or "")
-    checks = [login, _wired_check(host, wired_route_ok(host, run=run, prefer=_known_ipv4(hid)))]
+    checks = [login, _wired_check(host, wired_route_ok(host, run=run, prefer=_known_ipv4(hid),
+                                                       fallback=stored_addrs(hid, "ipv4")))]
     if login["ok"]:
         checks += [_worker_check(status), _x265_check(status, mac), _sleep_check(status),
                    _helper_check(vals, enabled)]

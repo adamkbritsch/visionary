@@ -12,7 +12,9 @@ children are gone within a second (and that the next `vworker sweep` removes the
 Likewise SCHED_IDLE: `chrt -p <x265 pid>` during an encode must say SCHED_IDLE."""
 import ast
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import random
@@ -2198,11 +2200,12 @@ class Status(Tmp):
         st = self.status()
         self.assertEqual(set(st), {"ok", "why", "code", "ac", "ethernet", "game", "resting_game",
                                    "heavy", "free_gb", "mem_available_gb", "busy", "x265",
-                                   "version", "sha256", "ipv4", "sleep_block"})
+                                   "version", "sha256", "ipv4", "remote", "remote_ipv4", "caps",
+                                   "sleep_block"})
         self.assertEqual(st, dict(st, ok=True, why="ready", code="ready", ac=True, ethernet=True,
                                   game=None, resting_game=None, heavy=None,
                                   mem_available_gb=None, busy=False, x265="4.1+1-1d117be",
-                                  version=1))
+                                  version=1, remote=False, caps=["remote", "sink"]))
         self.assertIsInstance(st["free_gb"], float)
         json.dumps(st)
 
@@ -4595,3 +4598,117 @@ class RealRestOnly(Tmp):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- remote sessions (the Mac's "Remote connection" switch, 2026-12-07) ----------------------
+
+TS_IP_OUT = Tmp.IP_OUT + "6: tailscale0    inet 100.79.196.81/32 scope global tailscale0\\  x\n"
+OVER_TAILSCALE = "100.121.121.2 50000 100.79.196.81 22"
+
+
+class RemoteSessions(Tmp):
+    """A remote session arrives over the VPN tunnel: that is its link, with no Ethernet asked;
+    every other rule (mains, no game, idle, memory, disk) stands, and only the Mac's explicit
+    `status remote` / a remote spec makes it one."""
+
+    def setUp(self):
+        super().setUp()
+        add_net(self.sys, "tailscale0", kind=65534, virtual=True, state="unknown")
+        write(os.path.join(self.sys, "class/net/enp4s0/carrier"), "0\n")    # away: no cable
+
+    def remote_status(self, **kw):
+        kw.setdefault("runner", FakeRunner(self.x265, TS_IP_OUT))
+        return self.status(**kw)
+
+    def test_the_tunnel_is_a_vpn_and_never_ethernet(self):
+        self.assertTrue(vworker.is_vpn(self.sys, "tailscale0"))
+        self.assertEqual(vworker.vpn_links(self.sys), ["tailscale0"])
+        self.assertFalse(vworker.is_vpn(self.sys, "wlan0"))
+        self.assertFalse(vworker.is_vpn(self.sys, "enp4s0"))
+        self.assertNotIn("tailscale0", vworker.ethernet_links(self.sys))
+        write(os.path.join(self.sys, "class/net/tailscale0/operstate"), "down\n")
+        self.assertFalse(vworker.is_vpn(self.sys, "tailscale0"))
+
+    @unittest.skipUnless(ZSTD, "zstd not installed")
+    def test_status_remote_over_the_tunnel_needs_no_ethernet(self):
+        st = self.remote_status(remote=True, ssh_connection=OVER_TAILSCALE)
+        self.assertEqual((st["ok"], st["code"], st["remote"], st["ethernet"]),
+                         (True, "ready", True, False), st)
+        self.assertEqual(st["remote_ipv4"], ["100.79.196.81"])
+        self.assertEqual(st["caps"], ["remote", "sink"])
+
+    def test_without_the_switch_the_tunnel_is_no_link(self):
+        st = self.remote_status(ssh_connection=OVER_TAILSCALE)
+        self.assertEqual((st["ok"], st["code"], st["remote"]), (False, "no_ethernet", False))
+
+    def test_remote_over_its_wifi_is_still_refused(self):
+        st = self.remote_status(remote=True, ssh_connection="192.0.2.5 50000 192.0.2.30 22")
+        self.assertEqual((st["ok"], st["code"], st["remote"]), (False, "no_ethernet", False))
+
+    def test_remote_keeps_every_other_rule(self):
+        write(os.path.join(self.sys, "class/power_supply/ACAD/online"), "0\n")
+        st = self.remote_status(remote=True, ssh_connection=OVER_TAILSCALE)
+        self.assertEqual((st["ok"], st["code"]), (False, "battery"))
+
+    def test_a_remote_spec_is_exactly_remote_true(self):
+        def spec(extra):
+            return base64.b64encode(json.dumps(dict({"x265_args": [], "frames": 5},
+                                                    **extra)).encode()).decode()
+        self.assertTrue(vworker.spec_remote(spec({"remote": True})))
+        for extra in ({}, {"remote": "yes"}, {"remote": 1}, {"remote": False}):
+            self.assertFalse(vworker.spec_remote(spec(extra)), extra)
+        self.assertFalse(vworker.spec_remote("not base64 !!"))
+
+
+class Sink(unittest.TestCase):
+    """`vworker sink`: the Mac's link measurement — it reads and throws away, nothing else."""
+
+    def sink(self, size, data, clock=None):
+        out = io.StringIO()
+        ticks = iter(range(100))
+        with contextlib.redirect_stdout(out):
+            rc = vworker.cmd_sink(size, stdin=io.BytesIO(data),
+                                  clock=clock or (lambda: float(next(ticks))))
+        return rc, (json.loads(out.getvalue()) if out.getvalue().strip() else None)
+
+    def test_it_counts_and_times_what_came(self):
+        rc, ans = self.sink(str(3 << 20), b"x" * (3 << 20))
+        self.assertEqual(rc, 0)
+        # three 1 MiB reads at clock 0, 1, 2: the first read starts the clock
+        self.assertEqual(ans, {"ok": True, "bytes": 3 << 20, "timed": 2 << 20, "secs": 2.0})
+
+    def test_it_stops_at_the_size_and_at_the_end(self):
+        self.assertEqual(self.sink("10", b"y" * 25)[1]["bytes"], 10)
+        self.assertEqual(self.sink("100", b"z" * 7)[1]["bytes"], 7)
+        self.assertEqual(self.sink("100", b"")[1], {"ok": True, "bytes": 0, "timed": 0, "secs": 0.0})
+
+    def test_a_bad_size_is_refused(self):
+        for bad in ("-1", "1e9", "", "12345678901234"):
+            self.assertEqual(self.sink(bad, b"x")[0], 1, bad)
+
+    def test_main_refuses_a_malformed_sink_or_status(self):
+        jobs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, jobs, True)
+        cfg = vworker.Config({"VWORKER_JOBS": jobs})
+        self.assertEqual(vworker.main(["sink"], cfg=cfg), 1)                 # no size: usage
+        self.assertEqual(vworker.main(["sink", "5", "elsewhere"], cfg=cfg), 1)
+        self.assertEqual(vworker.main(["status", "nonsense"], cfg=cfg), 1)
+
+
+class RemoteEncode(EncodeBase):
+    """A remote spec's watchdog does not ask for Ethernet: the stream comes over the tunnel."""
+
+    def start_remote(self, job, frames, **env):
+        spec = base64.b64encode(json.dumps({"x265_args": visionary_args(False), "frames": frames,
+                                            "remote": True}).encode()).decode()
+        return Running([sys.executable, VWORKER, "encode", job, spec], self.env(**env), False)
+
+    def test_ethernet_going_down_does_not_stop_a_remote_encode(self):
+        run = self.start_remote("seg_remote", 50, VWORKER_WATCH_INTERVAL=0.2)
+        pid = self.wait_started()
+        write(os.path.join(self.sys, "class/net/enp4s0/carrier"), "0\n")
+        time.sleep(1.5)                                        # several watchdog ticks
+        self.assertIsNone(run.p.poll(), run.stderr[-800:])    # still running
+        run.p.send_signal(signal.SIGTERM)
+        self.assertEqual(run.wait(), 76, run.stderr[-800:])
+        self.assert_cleaned("seg_remote", pid)
