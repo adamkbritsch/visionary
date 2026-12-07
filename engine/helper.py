@@ -128,9 +128,12 @@ REMOTE_SHARE = 0.5              # at most this share of the measured link...
 REMOTE_KEEP_MBPS = 60           # ...and never more than leaves this much free: a 4K stream
                                 #   (Visionary's own 4K masters peak at 57.5 Mbps)
 REMOTE_MIN_MBPS = 10            # less than this left to the helper: it does not help remotely
-REMOTE_PROBE_TTL = 1200         # s a link measurement stands
-PROBE_FIRST_BYTES = 2 << 20     # the first sink burst (the connection warms up on it)...
-PROBE_MAX_BYTES = 48 << 20      # ...then one sized to PROBE_SECS at that rate, up to this much
+REMOTE_PROBE_TTL = 1200         # s a link measurement stands...
+REMOTE_RETRY_TTL = 300          # ...or this long when it left the helper too little (links swing:
+                                #   70-110 Mbps measured minutes apart, 2026-12-07)
+PROBE_FIRST_BYTES = 4 << 20     # the first sink burst (the connection warms up on it)...
+PROBE_MIN_BYTES = 16 << 20      # ...then one sized to PROBE_SECS at that rate, at least this
+PROBE_MAX_BYTES = 48 << 20      # and at most this much; the faster of the two is the link's speed
 PROBE_SECS = 2.0
 PROBE_TIMEOUT = 30
 PEER_TTL = 300                  # s a Tailscale peer lookup is reused
@@ -1092,7 +1095,8 @@ class Helper:
         with _STATE_LOCK:
             m = dict(_LINK.get(self._id) or {})
         ip = self._route[0] if self._route else None
-        if not m or now - m.get("t", 0.0) >= REMOTE_PROBE_TTL or m.get("ip") != ip:
+        ttl = REMOTE_PROBE_TTL if m.get("cap") else REMOTE_RETRY_TTL     # too little: look sooner
+        if not m or now - m.get("t", 0.0) >= ttl or m.get("ip") != ip:
             capacity = self._measure_link()
             m = {"t": now, "ip": ip, "capacity": capacity, "cap": remote_cap_mbps(capacity)}
             with _STATE_LOCK:
@@ -1107,35 +1111,35 @@ class Helper:
 
     def _measure_link(self) -> float:
         """The remote link's speed in Mbps by `vworker sink`: a PROBE_FIRST_BYTES burst, then
-        one sized to PROBE_SECS at that rate (up to PROBE_MAX_BYTES); timed by the helper from
-        its first byte to its last. 0.0 when it can't be told. Never raises."""
+        one sized to PROBE_SECS at that rate (PROBE_MIN_BYTES to PROBE_MAX_BYTES), each timed by
+        the helper from its first byte to its last; the faster of the two (a short burst reads
+        low while the connection still ramps up). 0.0 when it can't be told. Never raises."""
         if self._probe is not None:
             try:
                 return float(self._probe() or 0.0)
             except Exception:  # noqa: BLE001
                 return 0.0
-        size, rate = PROBE_FIRST_BYTES, 0.0
-        for _attempt in range(2):
+        size, best = PROBE_FIRST_BYTES, 0.0
+        for attempt in range(2):
             cmd = self.argv("sink", str(size))
             if cmd is None:
-                return rate
+                return best
             try:
                 r = subprocess.run(cmd, input=os.urandom(size), capture_output=True,
                                    timeout=PROBE_TIMEOUT)
             except (OSError, ValueError, subprocess.SubprocessError):
-                return rate
+                return best
             ans = _last_json(r.stdout.decode("utf-8", "replace")) if r.returncode == 0 else None
             timed = ans.get("timed") if isinstance(ans, dict) else None
             secs = ans.get("secs") if isinstance(ans, dict) else None
             if not (isinstance(timed, int) and timed > 0
                     and isinstance(secs, (int, float)) and secs > 0):
-                return rate
+                return best
             rate = round(timed * 8 / float(secs) / 1e6, 1)
-            nxt = int(min(PROBE_MAX_BYTES, rate * 1e6 / 8 * PROBE_SECS))
-            if nxt <= size * 2:
-                break
-            size = nxt
-        return rate
+            best = max(best, rate)
+            if attempt == 0:
+                size = int(min(PROBE_MAX_BYTES, max(PROBE_MIN_BYTES, rate * 1e6 / 8 * PROBE_SECS)))
+        return best
 
     def _judge(self, s: dict) -> tuple:
         """(ok, why, code) of one status answer: protocol PROTOCOL_VERSION, the helper's own ok

@@ -2979,8 +2979,17 @@ class RemoteConnection(FakeRemoteCase):
         sinks = [c for c in self.calls() if c["verb"] == "sink"]
         self.assertEqual([c["args"][-1] for c in sinks], ["remote", "remote"])
         self.assertEqual(sinks[0]["got"], helper.PROBE_FIRST_BYTES)
-        self.assertGreater(sinks[1]["got"], helper.PROBE_FIRST_BYTES * 2)     # sized to the rate
+        self.assertGreaterEqual(sinks[1]["got"], helper.PROBE_MIN_BYTES)     # a real burst
+        # the fake times every burst at 0.5 s: the bigger one reads faster, and the faster wins
         self.assertAlmostEqual(rate, round(sinks[1]["got"] * 8 / 0.5 / 1e6, 1))
+
+    def test_a_too_slow_reading_is_measured_again_sooner(self):
+        readings = iter([65.0, 200.0])
+        t = [1000.0]
+        h, _seen = self.remote_helper(probe=lambda: next(readings), clock=lambda: t[0])
+        self.assertEqual(h.availability()[2], "slow_link")
+        t[0] += helper.REMOTE_RETRY_TTL + 1                         # not the full 20 minutes
+        self.assertEqual(h.available(), (True, "ready over the remote link: up to 100 of 200 Mbps"))
 
     def test_addresses_are_kept_across_a_relaunch(self):
         self.set_status(ipv4=["192.0.2.133"], remote_ipv4=[TS_IP])
