@@ -537,6 +537,12 @@ def _ensure_cfr(p, abort, progress=None, low_prio=False):
         # length and minutes of nothing would land on the end (see topaz.cfr_duration_cap).
         logbook.event(f"download {p.ep}: container runs past the picture — "
                       f"CFR capped at {res.capped_secs:.1f}s")
+    if res.blank_tail_bytes:
+        # Also worth saying: the file on the NAS ends in blank bytes (an unfinished download's
+        # last piece), so the CFR stops where its data does (topaz.blank_tail_start).
+        logbook.event(f"download {p.ep}: the source's last {res.blank_tail_bytes:,} bytes are "
+                      f"blank (an unfinished download) — read up to them, "
+                      f"{res.blank_lost_secs:.1f}s of declared picture past them")
     return True, f"downloaded + CFR @ {res.rate} ({res.frames} frames)"
 
 

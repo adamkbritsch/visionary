@@ -3597,3 +3597,26 @@ class SupersedeLegacyMasters(unittest.TestCase):
              mock.patch.object(settings, "get_show_replace_source", return_value=False):
             ok, _msg = stages.run_stage("upload", p)
         self.assertTrue(ok)
+
+
+class ABlankTailIsSaidInTheLog(unittest.TestCase):
+    """2026-12-06: a source ending in blank bytes (an unfinished download) is read up to them —
+    and the log says so, with how much declared picture lay past them."""
+
+    def test_the_trim_is_logged(self):
+        import topaz
+        p = episode_paths("A.P. Bio (2018)", "S02E05", "A.P.Bio.S02E05.Jaccuse.mkv",
+                          scratch_dir=tempfile.mkdtemp())
+        res = topaz.CfrResult(ok=True, frames=30917, rate="24000/1001", error_tail="",
+                              blank_tail_bytes=56965, blank_lost_secs=0.69)
+        with mock.patch("orchestrator.apply_container"), \
+             mock.patch.object(topaz, "is_cfr_ready", return_value=False), \
+             mock.patch("plan.plan_for", return_value={"topaz": "upscale"}), \
+             mock.patch.object(topaz, "to_cfr", return_value=res), \
+             mock.patch.object(stages.logbook, "event") as ev:
+            ok, msg = stages._ensure_cfr(p, None)
+        self.assertTrue(ok)
+        self.assertIn("30917 frames", msg)
+        said = " ".join(str(c.args[0]) for c in ev.call_args_list)
+        self.assertIn("last 56,965 bytes are blank", said)
+        self.assertIn("0.7s of declared picture past them", said)

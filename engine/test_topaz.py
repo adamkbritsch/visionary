@@ -804,3 +804,91 @@ class WrongDeclaredRateOnRealMedia(unittest.TestCase):
                     self.assertIsNone(topaz.declared_rate_mismatch(dst))
 
 
+
+
+import os
+import shutil
+import tempfile
+
+
+class ABlankTailIsReadUpToItsData(unittest.TestCase):
+    """Live 2026-12-06: A.P. Bio S02E05 ended in 70,718 zero bytes (an unfinished download's last
+    piece). The CFR read the whole picture, met the zeros as invalid data and failed its MP4
+    trailer on every attempt, until the episode was parked and the series went on without it."""
+
+    HEAD = b"\x1aE\xdf\xa3" * 100           # 400 bytes of not-zero
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def _file(self, data, zeros):
+        path = os.path.join(self.td, "src.mkv")
+        with open(path, "wb") as f:
+            f.write(data + b"\0" * zeros)
+        return path
+
+    def test_where_a_blank_tail_starts(self):
+        self.assertEqual(topaz.blank_tail_start(self._file(self.HEAD, 56965)), 400)
+        self.assertIsNone(topaz.blank_tail_start(self._file(self.HEAD, 100)))   # padding, not damage
+        self.assertIsNone(topaz.blank_tail_start(self._file(self.HEAD, 0)))
+        self.assertEqual(topaz.blank_tail_start(self._file(b"", 8192)), 0)       # nothing but blank
+        self.assertIsNone(topaz.blank_tail_start(os.path.join(self.td, "missing.mkv")))
+
+    def test_a_blank_run_longer_than_one_scan(self):
+        with mock.patch.object(topaz, "BLANK_TAIL_SCAN_BYTES", 1024):
+            self.assertEqual(topaz.blank_tail_start(self._file(b"x" * 3000, 10000)), 3000)
+
+    def test_the_read_ends_where_the_data_does(self):
+        odd = "/a/b, c's (1).mkv"
+        self.assertEqual(topaz.readable_input(odd), odd)
+        self.assertEqual(topaz.readable_input(odd, 400), f"subfile,,start,0,end,400,,:{odd}")
+
+    def _to_cfr(self, src, *, want, have):
+        out = os.path.join(self.td, "out.mp4")
+        timing = {src: (23.976, want), out: (23.976, have)}
+        with mock.patch.object(topaz, "declared_rate_mismatch", return_value=None), \
+             mock.patch.object(topaz, "_fps_fraction", return_value="24000/1001"), \
+             mock.patch.object(topaz, "_is_already_cfr", return_value=False), \
+             mock.patch.object(topaz, "cfr_duration_cap", return_value=None), \
+             mock.patch.object(topaz, "_cfr_pix_fmt", return_value="yuv420p"), \
+             mock.patch.object(topaz, "_cfr_height", return_value=1080), \
+             mock.patch.object(topaz, "source_color", return_value=None), \
+             mock.patch.object(topaz, "is_cfr_ready", return_value=True), \
+             mock.patch.object(topaz, "timestamp_holes", return_value=0), \
+             mock.patch.object(topaz, "media_timing", side_effect=lambda p, *a, **k: timing[p]), \
+             mock.patch.object(topaz, "_run_ffmpeg", return_value=(0, 30917, False, "")) as rf:
+            r = topaz.to_cfr(src, out)
+        return rf.call_args.args[0] if rf.called else None, r, out
+
+    def test_a_short_blank_tail_is_read_up_to_and_said(self):
+        src = self._file(self.HEAD, 56965)
+        cmd, r, _out = self._to_cfr(src, want=1290.144, have=1289.45)
+        self.assertEqual(cmd[cmd.index("-i") + 1], f"subfile,,start,0,end,400,,:{src}")
+        self.assertTrue(r.ok)
+        self.assertEqual((r.blank_tail_bytes, r.blank_lost_secs), (56965, 0.69))
+
+    def test_more_than_a_few_seconds_missing_is_damage_not_a_trim(self):
+        src = self._file(self.HEAD, 56965)
+        out = os.path.join(self.td, "out.mp4")
+        open(out, "wb").close()
+        _cmd, r, out = self._to_cfr(src, want=1290.144, have=1200.0)
+        self.assertFalse(r.ok)
+        self.assertIn("damaged", r.error_tail)
+        self.assertIn("90 s of its picture can't be read", r.error_tail)
+        self.assertFalse(os.path.exists(out))                         # never left to be reused
+
+    def test_a_blank_file_is_refused_before_any_work(self):
+        src = self._file(b"", 8192)
+        with mock.patch.object(topaz, "_run_ffmpeg", side_effect=AssertionError("no ffmpeg")):
+            r = topaz.to_cfr(src, os.path.join(self.td, "out.mp4"))
+        self.assertFalse(r.ok)
+        self.assertIn("nothing but zero bytes", r.error_tail)
+
+    def test_an_intact_file_reads_as_itself(self):
+        src = self._file(self.HEAD, 0)
+        cmd, r, _out = self._to_cfr(src, want=1290.0, have=1290.0)
+        self.assertEqual(cmd[cmd.index("-i") + 1], src)
+        self.assertEqual((r.blank_tail_bytes, r.blank_lost_secs), (0, 0.0))

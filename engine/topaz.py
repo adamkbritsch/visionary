@@ -226,6 +226,9 @@ class CfrResult:
     error_tail: str
     capped_secs: float = 0.0     # >0 when the source's container outran its own picture
                                  # and the pass was bounded (see cfr_duration_cap)
+    blank_tail_bytes: int = 0    # >0 when the source ENDS in blank bytes (an unfinished download's
+                                 # last piece) and the pass read only up to them (blank_tail_start)
+    blank_lost_secs: float = 0.0  # ...and how much picture the source declares past them
 
 
 def first_field(out) -> str:
@@ -658,6 +661,47 @@ def build_cfr_copy_command(ffmpeg, src, dst, *, low_prio=False, duration_cap=Non
     ]
 
 
+# ---- a source that ENDS IN BLANK BYTES ----------------------------------------------------------
+# A download whose last piece was never written ends in zeros (live 2026-12-06: A.P. Bio S02E05,
+# its last 70,718 bytes). The Matroska demuxer reads the whole picture, meets the zeros as invalid
+# data, and ffmpeg fails the MP4 CFR's trailer over them, on every attempt, until the episode was
+# parked and the series went on without it. Reading only the bytes BEFORE the zeros ends the input
+# cleanly (ffmpeg's subfile protocol) and loses nothing that was ever there. More than
+# BLANK_TAIL_MAX_LOST_SECS of declared picture past them is real damage and is never trimmed away:
+# the master would replace the original on the NAS that much short.
+BLANK_TAIL_MIN_BYTES = 4096          # a shorter zero run can be a container's own padding
+BLANK_TAIL_SCAN_BYTES = 4 * 1024 * 1024
+BLANK_TAIL_MAX_LOST_SECS = 5.0
+
+
+def blank_tail_start(path):
+    """Byte offset where a run of zero bytes running to the END of `path` begins, when that run is
+    at least BLANK_TAIL_MIN_BYTES long; None otherwise, or when the file can't be read."""
+    try:
+        size = os.path.getsize(path)
+        end = size
+        with open(path, "rb") as fh:
+            while end > 0:
+                start = max(0, end - BLANK_TAIL_SCAN_BYTES)
+                fh.seek(start)
+                kept = fh.read(end - start).rstrip(b"\0")
+                if kept:
+                    end = start + len(kept)
+                    break
+                end = start
+    except OSError:
+        return None
+    return end if size - end >= BLANK_TAIL_MIN_BYTES else None
+
+
+def readable_input(path, blank_at=None) -> str:
+    """PURE. ffmpeg's `-i` for `path`: the file itself, or, given `blank_at` (blank_tail_start),
+    only its bytes before that offset, so the read ends where the data does."""
+    if blank_at is None:
+        return path
+    return f"subfile,,start,0,end,{int(blank_at)},,:{path}"
+
+
 def to_cfr(source, dst, *, abort=None, on_progress=None, low_prio=False,
            copy_only=False) -> CfrResult:
     """Give `source` a CONSTANT frame rate in `dst`. If the source is ALREADY CFR (the common
@@ -676,7 +720,18 @@ def to_cfr(source, dst, *, abort=None, on_progress=None, low_prio=False,
     A container that DECLARES a rate its frames do not run at (declared_rate_mismatch) never
     passes that rate on. A re-encode is timed at the frames' own rate, since `-r 500/21` over
     24000/1001 frames drops 1 in 144 to hold the wrong clock. A copy keeps its packets and
-    declares the right rate over them, because every later stage reads this file's timing."""
+    declares the right rate over them, because every later stage reads this file's timing.
+
+    A source that ENDS IN BLANK BYTES (blank_tail_start: an unfinished download's last piece) is
+    read only up to them. The result says how many (blank_tail_bytes) and how much declared
+    picture lay past them (blank_lost_secs); more than BLANK_TAIL_MAX_LOST_SECS of it fails the
+    pass, saying so, rather than make a CFR that would ship a short master."""
+    blank = blank_tail_start(source)
+    if blank == 0:
+        return CfrResult(ok=False, frames=0, rate="source",
+                         error_tail=("the source file is blank (nothing but zero bytes): an "
+                                     "unfinished download — replace it on the NAS"))
+    src_in = readable_input(source, blank)
     lie = declared_rate_mismatch(source)
     rate = true_rate = lie[1] if lie else _fps_fraction(source)
     # Only a PROVEN rate (a container that lies about its own) overrides the stream's: passing
@@ -687,10 +742,10 @@ def to_cfr(source, dst, *, abort=None, on_progress=None, low_prio=False,
                                                      # than its own picture would pad every later stage
     copied = copy_only or (not lie and _is_already_cfr(source, check_rate=False))
     if copied:
-        cmd = build_cfr_copy_command(FFMPEG_HB, source, dst, low_prio=low_prio,
+        cmd = build_cfr_copy_command(FFMPEG_HB, src_in, dst, low_prio=low_prio,
                                      duration_cap=cap, rate=(rate if lie else None))
     else:
-        cmd = build_cfr_command(FFMPEG_HB, source, dst, rate=rate,
+        cmd = build_cfr_command(FFMPEG_HB, src_in, dst, rate=rate,
                                 pix=_cfr_pix_fmt(source), color=source_color(source),
                                 low_prio=low_prio, height=_cfr_height(source),
                                 duration_cap=cap)
@@ -712,6 +767,21 @@ def to_cfr(source, dst, *, abort=None, on_progress=None, low_prio=False,
         ok = False
         tail = ("the CFR came out %d frame(s) short of the running time it advertises — "
                 "the encoder dropped them" % holes)
+    blank_bytes, lost = 0, 0.0
+    if blank is not None:
+        try:
+            blank_bytes = os.path.getsize(source) - blank
+        except OSError:
+            pass
+    if ok and blank is not None:
+        _fps, want = media_timing(source)
+        _fps, have = media_timing(dst)
+        lost = max(0.0, float(cap or want or 0.0) - float(have or 0.0))
+        if lost > BLANK_TAIL_MAX_LOST_SECS:
+            ok = False
+            tail = (f"the source is damaged: its last {blank_bytes / 1e6:.1f} MB are blank (an "
+                    f"unfinished download) and {lost:.0f} s of its picture can't be read — "
+                    f"replace it on the NAS")
     if not ok and os.path.exists(dst):
         try: os.remove(dst)
         except OSError: pass
@@ -719,7 +789,8 @@ def to_cfr(source, dst, *, abort=None, on_progress=None, low_prio=False,
         frames = _frame_count(dst)
     return CfrResult(ok=ok, frames=frames, rate=(rate or "source"),
                      error_tail=("aborted" if aborted else tail),
-                     capped_secs=float(cap or 0.0))
+                     capped_secs=float(cap or 0.0),
+                     blank_tail_bytes=blank_bytes, blank_lost_secs=round(lost, 2))
 
 
 # In-flight Topaz ffmpeg subprocesses, so a run-stop or app shutdown can kill them —
