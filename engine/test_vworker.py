@@ -13,6 +13,7 @@ Likewise SCHED_IDLE: `chrt -p <x265 pid>` during an encode must say SCHED_IDLE."
 import ast
 import base64
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -525,7 +526,8 @@ class Tmp(unittest.TestCase):
                "VWORKER_JOBS": self.jobs, "VWORKER_PROC": self.proc, "VWORKER_SYS": self.sys,
                "VWORKER_MIN_FREE_GB": "0", "VWORKER_STATUS_SAMPLE": "1",
                "VWORKER_REST_FILE": self.rest_file, "VWORKER_REST_SEEN": self.rest_seen,
-               "VWORKER_SYSTEMD_RUN": "", "VWORKER_IONICE": ""}
+               "VWORKER_SYSTEMD_RUN": "", "VWORKER_IONICE": "",
+               "VWORKER_BG_LOCK": os.path.join(self.tmp, "state", "ally-bg.lock")}
         env.update({("VWORKER_" + k.upper()): str(v) for k, v in over.items()})
         return vworker.Config(env)
 
@@ -3234,7 +3236,8 @@ class EncodeBase(Tmp):
                    VWORKER_JOBS=self.jobs, VWORKER_PROC=self.proc, VWORKER_SYS=self.sys,
                    VWORKER_STATUS_SAMPLE="0.05", VWORKER_MIN_FREE_GB="0",
                    VWORKER_REST_FILE=self.rest_file, VWORKER_REST_SEEN=self.rest_seen,
-                   VWORKER_SYSTEMD_RUN="", VWORKER_IONICE="", FAKE_X265_RAN=self.ran)
+                   VWORKER_SYSTEMD_RUN="", VWORKER_IONICE="", FAKE_X265_RAN=self.ran,
+                   VWORKER_BG_LOCK=os.path.join(self.tmp, "state", "ally-bg.lock"))
         for k in ("SSH_CONNECTION", "VWORKER_IN_SCOPE", "VWORKER_SCOPE_MAX"):
             env.pop(k, None)
         env.update({k: str(v) for k, v in over.items()})
@@ -4712,3 +4715,68 @@ class RemoteEncode(EncodeBase):
         run.p.send_signal(signal.SIGTERM)
         self.assertEqual(run.wait(), 76, run.stderr[-800:])
         self.assert_cleaned("seg_remote", pid)
+
+
+# ---- the machine's shared background-work lock (2026-12-13) ----------------------------------
+
+def _hold_lock(path):
+    """Take the lock as another worker (Plexify's karaoke) would: the fd that holds it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+class SharedBackgroundLock(Tmp):
+    """One unit of background work at a time on the machine: while another worker holds
+    ally-bg.lock the helper is busy, and a status only peeks at it."""
+
+    @unittest.skipUnless(ZSTD, "zstd not installed")
+    def test_status_is_busy_while_another_worker_holds_it(self):
+        self.assertTrue(self.status()["ok"])
+        fd = _hold_lock(self.cfg().bg_lock)
+        try:
+            st = self.status()
+        finally:
+            os.close(fd)
+        self.assertEqual((st["ok"], st["code"], st["busy"]), (False, "busy", True))
+        self.assertIn("ally-bg.lock", st["why"])
+        self.assertTrue(self.status()["ok"])                         # let go: ready again
+
+    def test_no_lock_file_is_nobody_holding_it(self):
+        self.assertFalse(vworker.bg_lock_busy(os.path.join(self.tmp, "none", "ally-bg.lock")))
+
+    def test_a_status_never_keeps_the_lock(self):
+        path = self.cfg().bg_lock
+        os.close(_hold_lock(path))                                   # the file exists, free
+        self.assertFalse(vworker.bg_lock_busy(path))
+        os.close(_hold_lock(path))                                   # still free after the peek
+
+
+class SharedLockEncode(EncodeBase):
+    def test_an_encode_refuses_while_another_worker_holds_the_lock(self):
+        fd = _hold_lock(self.cfg().bg_lock)
+        try:
+            run = self.start("seg_bg", 5, dv=False)
+            self.assertEqual(run.wait(), 77, run.stderr[-800:])
+        finally:
+            os.close(fd)
+        v = run.vline()
+        self.assertEqual((v["result"], v.get("code")), ("refused", "busy"))
+        self.assertIn("ally-bg.lock", v["why"])
+        self.assertFalse(os.path.exists(self.ran))                   # no x265 ever started
+
+    def test_an_encode_holds_the_lock_for_its_whole_job(self):
+        path = self.cfg().bg_lock
+        run = self.start("seg_hold", 50, dv=False)
+        pid = self.wait_started()
+        fd = os.open(path, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError):                 # karaoke could not start
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run.p.send_signal(signal.SIGTERM)
+            self.assertEqual(run.wait(), 76, run.stderr[-800:])
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)           # free once the job ended
+        finally:
+            os.close(fd)
+        self.assert_cleaned("seg_hold", pid)

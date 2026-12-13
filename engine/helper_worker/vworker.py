@@ -46,6 +46,12 @@ Wire protocol v1 (the Mac half lives in engine/helper.py):
     vworker sweep                  delete job dirs nobody owns any more
 Every invocation installs its SIGTERM/SIGHUP/SIGINT handlers first, then sweeps.
 
+SHARED BACKGROUND-WORK LOCK (2026-12-13): ~/.local/state/ally-bg.lock (Config.bg_lock), an
+flock every background worker on this machine takes for each unit of its work -- an encode for
+its whole job, Plexify's karaoke worker for each song -- so two never overlap. While another
+process holds it, status says busy (code "busy") and an encode refuses as busy: the Mac keeps
+the segment, as with any other refusal. A status only peeks (LOCK_NB, let go at once).
+
 Exit classification: "disconnected" only when the Mac's side went away -- the input stream
 broke (zstd reports a read failure such as a premature end, or zstd failed while x265 exited
 0, or the stream ended early), stdout/stderr broke, SIGHUP/SIGTERM, the parent died, Ethernet
@@ -359,6 +365,11 @@ class Config:
         self.systemd_run = tool("VWORKER_SYSTEMD_RUN", "systemd-run")
         self.ionice = tool("VWORKER_IONICE", "ionice")
         self.jobs = env.get("VWORKER_JOBS") or os.path.join(home, "visionary-scratch", "jobs")
+        # the machine's SHARED background-work lock (2026-12-13): one unit of background work
+        # at a time on this machine -- an encode holds it for its whole job, Plexify's karaoke
+        # worker for each song (bg_lock_busy / EncodeJob._take_bg_lock)
+        self.bg_lock = env.get("VWORKER_BG_LOCK") or os.path.join(home, ".local", "state",
+                                                                   "ally-bg.lock")
         # the worker's own scratch dir (the jobs dir's parent) keeps when each resting game
         # was first seen at rest
         self.rest_seen = env.get("VWORKER_REST_SEEN") or os.path.join(
@@ -539,6 +550,29 @@ def is_vpn(sys_root, name):
     if _read(os.path.join(d, "carrier")) == "0":
         return False
     return _read(os.path.join(d, "operstate")) in ("up", "unknown")
+
+
+def bg_lock_busy(path):
+    """Does another process hold the machine's shared background-work lock (Config.bg_lock: an
+    flock on that file, taken by every background worker on this machine for each unit of its
+    work)? Tried without waiting and let go at once -- a status never holds it. No lock file:
+    nobody holds it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+BG_BUSY_WHY = "busy: another background job has this machine (%s)"
 
 
 def vpn_links(sys_root):
@@ -2310,6 +2344,7 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
     mem_ok, mem_why = memory_verdict(cfg, mem, resting)
     free = free_gb(cfg.jobs)
     busy_jobs = live_encode_jobs(cfg, exclude_job)
+    bg_busy = not busy_jobs and bg_lock_busy(cfg.bg_lock)    # another worker's unit of work
     ver = x265_version(cfg.x265, runner)
     zstd_ok = _zstd_ok(cfg)
     if not ac:
@@ -2322,6 +2357,8 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
         code, why = "game", WHY_WAKING
     elif busy_jobs:
         code, why = "busy", "busy: encoding job %s" % busy_jobs[0]
+    elif bg_busy:
+        code, why = "busy", BG_BUSY_WHY % os.path.basename(cfg.bg_lock)
     elif heavy:
         code, why = "heavy", "busy: %s" % heavy
     elif not mem_ok:
@@ -2335,10 +2372,11 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
     else:
         code, why = "ready", "ready"
     ok = bool(ac and link_ok and not game and not waking and not heavy and mem_ok
-              and free >= cfg.min_free_gb and ver and zstd_ok and not busy_jobs)
+              and free >= cfg.min_free_gb and ver and zstd_ok and not busy_jobs and not bg_busy)
     return {"ok": ok, "why": why, "code": code, "ac": ac, "ethernet": ethernet, "game": game,
             "resting_game": resting, "heavy": heavy, "free_gb": round(free, 1),
-            "mem_available_gb": None if mem is None else _gb_down(mem), "busy": bool(busy_jobs),
+            "mem_available_gb": None if mem is None else _gb_down(mem),
+            "busy": bool(busy_jobs or bg_busy),
             "x265": ver, "version": PROTOCOL_VERSION, "sha256": self_sha256(),
             "ipv4": wired_ipv4(links, runner), "remote": over_vpn,
             "remote_ipv4": wired_ipv4(vpn_links(cfg.sys), runner), "caps": list(CAPS),
@@ -2588,6 +2626,7 @@ class EncodeJob:
         self.hung = None                           # (what, output_closed) once we killed it
         self.resting = None                        # the label of a game resting as it started
         self.remote = False                        # a remote session (spec_remote): no Ethernet asked
+        self.bg_fd = None                          # the shared background-work lock, while held
         self.scope_argv = None                     # set by prepare: go on in a capped scope
         self.scope_max = None                      # and the MemoryMax it asks for (bytes)
         # the game checks: rest ages (B3) and every resting game this job has seen (its
@@ -2900,6 +2939,9 @@ class EncodeJob:
                 # no game rests: a scope of its own all the same, for its idle CPU weight
                 self.scope_argv = scope_argv(self.cfg, self.job_id, b64)
                 return None                   # cmd_encode re-execs: the scope claims it
+            if not self._take_bg_lock():      # the process that claims the job holds the lock
+                self.code = "busy"
+                return ("refused", BG_BUSY_WHY % os.path.basename(self.cfg.bg_lock))
             os.makedirs(self.jobdir, mode=0o700, exist_ok=True)
             write_marker(self.jobdir, "encode", self.cfg.proc)
         if "{rpu}" in self.args and not os.path.isfile(self.rpu):
@@ -3115,11 +3157,39 @@ class EncodeJob:
         self._kill_children()
         return (self.result, self.why, self._encoded() or 0)
 
+    def _take_bg_lock(self):
+        """Hold the machine's shared background-work lock (Config.bg_lock) for this whole job:
+        one unit of background work at a time on the machine (Plexify's karaoke worker takes it
+        for each song). False when another process holds it. The fd is close-on-exec, so no
+        child keeps it; it is let go at finish, or by the kernel when this process ends. A lock
+        file that cannot be made is held by nobody: the job goes on."""
+        try:
+            os.makedirs(os.path.dirname(self.cfg.bg_lock), exist_ok=True)
+            fd = os.open(self.cfg.bg_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self.bg_fd = fd
+        return True
+
+    def _release_bg_lock(self):
+        fd, self.bg_fd = self.bg_fd, None
+        if fd is not None:
+            try:
+                os.close(fd)                      # closing the only fd lets the flock go
+            except OSError:
+                pass
+
     def finish(self, result, why, frames):
         """Cleanup common to every exit, whatever failed before it (a watcher thread that
         could not start included): children dead, the sleep block gone, the watchdog and the
         fast watch told to stop and joined -- only threads that started are -- so none
-        outlives the job, the job dir gone, the VWORKER line last. Never raises."""
+        outlives the job, the job dir gone, the shared background-work lock let go, the VWORKER
+        line last. Never raises."""
         for step in (self._kill_children, self._stop_inhibitor):
             try:
                 step()
@@ -3142,6 +3212,7 @@ class EncodeJob:
                 _rmtree(self.jobdir)
         except Exception:
             pass
+        self._release_bg_lock()               # the children are dead: the machine is free again
         rec = {"result": result, "why": why, "frames": int(frames or 0)}
         if result in ("yielded", "refused") and self.code in REASON_CODES:
             rec["code"] = self.code           # the Mac's status line reads this, not the why
