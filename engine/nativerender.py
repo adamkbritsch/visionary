@@ -61,6 +61,16 @@ books/sdr.json (the published render's size and mtime, written just before the r
 orchestrator's stage_done and the remux accept an SDR render ONLY when it vouches for it
 (sdr_render_ok), so nothing that was accepted before changes.
 
+STORE MODE (2026-12-13, chunkexport): a movie whose chunks will not all fit beside its render
+renders from their EXPORTS instead — each chunk measured and encoded on its own, recorded, and its
+ProRes deleted. render() goes to store mode when any chunk is exported already (the orchestrator
+exports some while Topaz is still writing, to keep room), or, for an item the caller allows
+(`exports`), when the normal render will not fit above the floor. It then exports every chunk
+still on disk (reported as the analysis: each one resumes, and a deploy may cut it), adopts their
+measurements as the analysis' own units, and joins their pieces into the encode. Only renders
+with no peak gate do it (chunkexport.eligible_spec). An export made with another measurement or
+encode cannot be redone, so it is discarded and Topaz makes that chunk again.
+
 THE BOOKS live in <dv_render>.dvrender/ — never in segdir/native/, so nativelane's marker logic
 (_native_claimed) stays false and the hand-off code drops the item's chunks like any rendered
 item's:
@@ -86,6 +96,7 @@ import sys
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 
+import chunkstore
 import dvcap
 import dvnative
 import logbook
@@ -374,11 +385,13 @@ def record_cpu(p, phase: str, key: str, cpu_s: float, frames: int) -> None:
 # ---- what the books were made from ---------------------------------------------------------
 
 def input_stats(spec: RenderSpec) -> list:
-    """[[first, path, size, mtime_ns], ...] of the real inputs. Raises OSError for a missing one."""
+    """[[first, path, size, mtime_ns], ...] of the real inputs — an exported chunk's off its export
+    record (chunkstore.file_stats: what Topaz left, so the books stay valid). Raises OSError for
+    one that is neither on disk nor exported whole."""
     out = []
     for a, path in spec.inputs[:-1]:
-        st = os.stat(path)
-        out.append([a, os.path.abspath(path), st.st_size, st.st_mtime_ns])
+        size, mtime_ns = chunkstore.file_stats(path)
+        out.append([a, os.path.abspath(path), size, mtime_ns])
     return out
 
 
@@ -701,13 +714,17 @@ def _rpu_ready(p, state: dict) -> bool:
         return False
 
 
-def _analyse(p, spec: RenderSpec, state: dict, abort, progress, should_pause) -> dict:
-    """Phase 1 -> state["rpu"] {sha256, frames, max_cll, shots}. Resumes per range/chunk."""
+def _analyse(p, spec: RenderSpec, state: dict, abort, progress, should_pause,
+             store: bool = False) -> dict:
+    """Phase 1 -> state["rpu"] {sha256, frames, max_cll, shots}. Resumes per range/chunk. In store
+    mode every chunk's unit comes from its export (_adopt_measurements): nothing is measured."""
     ep = getattr(p, "ep", "?")
     if _rpu_ready(p, state):
         return state["rpu"]
     total = spec.total
     work = _book(p, ANALYSIS_DIR)
+    if store:
+        _adopt_measurements(spec, work)
     ranges, joins = spec.analysis_plan()
     ends = [b for _a, b in ranges] if ranges is not None else [a for a, _p in spec.inputs[1:]]
     unit = "range" if ranges is not None else "chunk"
@@ -831,7 +848,8 @@ def _finish_attempt(p, spec: RenderSpec, hdr: tuple, attempt: int, abort, progre
     return cpu
 
 
-def _encode(p, spec: RenderSpec, rpu: dict, abort, progress, should_pause) -> dict:
+def _encode(p, spec: RenderSpec, rpu: dict, abort, progress, should_pause,
+            pieces: list | None = None) -> dict:
     """Phases 2-4 -> the kept render's record {kbps, peak, verdict, attempts, size, mtime_ns},
     the render itself at books/render.mov. Each attempt encodes AND finishes, and the peak is
     measured on the finished file — the bytes remux_ship_render measures again before it ships
@@ -870,20 +888,31 @@ def _encode(p, spec: RenderSpec, rpu: dict, abort, progress, should_pause) -> di
     for attempt in range(peakplan.MAX_REEXPORTS + 1):
         n = attempt + 1
         _checkpoint(abort, should_pause, f"encode attempt {n}")
-        _need_room(p, int(encode_bytes_estimate(kbps, total, spec.fps) * (1 + FINISH_HEADROOM)),
-                   f"encode attempt {n} and its finish")
-        _rm(prog)
+        if pieces is not None:
+            # STORE MODE: the encode is the exported pieces joined in order (chunkexport: each is
+            # this very encode of its chunk alone, starting on a keyframe)
+            _need_room(p, int(sum(os.path.getsize(x) for x in pieces) * (1 + FINISH_HEADROOM)),
+                       "joining the exported pieces and the finish")
+            _report(progress, ep, spec, "encode", 0.0, attempt=n, kbps=kbps,
+                    sub="joining the exported chunks")
+            cpu = _join_pieces(pieces, out, abort,
+                               lambda f, n=n: _report(progress, ep, spec, "encode", f, attempt=n,
+                                                      kbps=kbps, sub="joining the exported chunks"))
+        else:
+            _need_room(p, int(encode_bytes_estimate(kbps, total, spec.fps) * (1 + FINISH_HEADROOM)),
+                       f"encode attempt {n} and its finish")
+            _rm(prog)
 
-        def on_poll(n=n, k=kbps):
-            got = progress_frames(prog)
-            if got is not None:
-                _report(progress, ep, spec, "encode", got / total, attempt=n, kbps=k,
-                        sub=again(n))
+            def on_poll(n=n, k=kbps):
+                got = progress_frames(prog)
+                if got is not None:
+                    _report(progress, ep, spec, "encode", got / total, attempt=n, kbps=k,
+                            sub=again(n))
 
-        _report(progress, ep, spec, "encode", 0.0, attempt=n, kbps=kbps, sub=again(n))
-        cpu = _run(build_encode_command(FFMPEG, spec, out, kbps, concat=concat, progress=prog),
-                   encode_timeout(total), abort, should_pause, f"encode attempt {n}",
-                   on_poll=on_poll)
+            _report(progress, ep, spec, "encode", 0.0, attempt=n, kbps=kbps, sub=again(n))
+            cpu = _run(build_encode_command(FFMPEG, spec, out, kbps, concat=concat, progress=prog),
+                       encode_timeout(total), abort, should_pause, f"encode attempt {n}",
+                       on_poll=on_poll)
         frames = dvcap.count_hevc_frames(out, FFPROBE)
         if frames != total:
             raise RuntimeError(f"the encode has {frames} frames, the source {total}")
@@ -913,6 +942,8 @@ def _encode(p, spec: RenderSpec, rpu: dict, abort, progress, should_pause) -> di
             verdict = "under-cap"
             break
         nxt, why_not = peakplan.reexport_plan(kbps, peak, cap, prev=prev)
+        if pieces is not None:          # never: a store render has no gate (chunkexport.eligible_spec)
+            nxt, why_not = None, "its chunks were exported: there is nothing to re-encode from"
         if nxt is None or attempt >= peakplan.MAX_REEXPORTS:
             why = ("no re-encodes left" if nxt is not None else
                    {"under-floor": f"a fitting target would be under {peakplan.REEXPORT_FLOOR_KBPS} kb/s",
@@ -1045,7 +1076,156 @@ def sdr_render_ok(p) -> bool:
             and (proof.get("size"), proof.get("mtime_ns")) == (st.st_size, st.st_mtime_ns))
 
 
-def render(p, spec: RenderSpec, abort=None, progress=None, should_pause=None) -> tuple:
+# ---- STORE MODE: a render from exported chunks (chunkexport) -------------------------------
+
+def _chunk_units(spec: RenderSpec) -> list:
+    """[(k, first, frames, path)] for every chunk input."""
+    ins = spec.inputs
+    return [(k, a, b - a, path) for k, ((a, path), (b, _q)) in enumerate(zip(ins, ins[1:]))]
+
+
+def _exported_inputs(spec: RenderSpec) -> list:
+    """The chunk inputs whose file is gone and whose export is whole (chunkstore)."""
+    if spec.single:
+        return []
+    return [path for _k, _a, _n, path in _chunk_units(spec)
+            if not os.path.exists(path)
+            and chunkstore.record(os.path.dirname(path), os.path.basename(path)) is not None]
+
+
+def whole_render_need(spec: RenderSpec, analysed: bool = False) -> int:
+    """PURE-ish. The most a render of `spec` from its chunks on disk writes at once: its
+    analysis' two intermediates of the largest chunk (one stream: one measured while the next is
+    built; none once `analysed`), or its encode and finish, whichever is more."""
+    biggest = max((n for _k, _a, n, _p in _chunk_units(spec)), default=0)
+    analysis = 0 if (spec.sdr or analysed) else 2 * biggest * nativelane.INTERMEDIATE_BYTES_PER_FRAME
+    encode = int(encode_bytes_estimate(spec.kbps, spec.total, spec.fps) * (1 + FINISH_HEADROOM))
+    return max(analysis, encode)
+
+
+def _store_mode(p, spec: RenderSpec, state: dict, exports: bool) -> bool:
+    """Does this render run in STORE MODE — every chunk exported (chunkexport), the render made
+    from the store? Yes when any chunk is exported already; or, when exports are allowed for the
+    item (chunkexport.allowed) and the spec can use them, when the normal render will not fit
+    above the floor beside its own chunks (a movie runs alone: nothing else will free room)."""
+    import chunkexport
+    if spec.single:
+        return False
+    if _exported_inputs(spec):
+        bad = chunkexport.eligible_spec(spec)
+        if bad:
+            raise RuntimeError(f"some of its chunks were exported, but {bad}")
+        return True
+    if not exports or chunkexport.eligible_spec(spec) or _kept_render(p):
+        return False
+    du = _disk(books_dir(p))
+    if du is None:
+        return False
+    need = whole_render_need(spec, analysed=_rpu_ready(p, state))
+    try:
+        return disk_reason(du[0], du[1], need, "the render") is not None
+    except RuntimeError:            # more than the volume could ever hold: chunk by chunk it is
+        return True
+
+
+def _check_store(spec: RenderSpec) -> None:
+    """Every export's measurement and encode must be what this spec would make. One that is not
+    (a pin or picture chain changed since) cannot be redone — its ProRes is gone — so it is
+    discarded and the item goes back to Topaz for those chunks: raises RuntimeError saying so."""
+    import chunkexport
+    want_m, want_e = chunkexport.measure_print(spec), chunkexport.encode_print(spec)
+    stale = []
+    for _k, _a, _n, path in _chunk_units(spec):
+        segdir, name = os.path.dirname(path), os.path.basename(path)
+        rec = chunkstore.record(segdir, name)
+        if rec is None:
+            continue
+        if not (chunkexport.same_print(rec.get("measure"), want_m)
+                and chunkexport.same_print(rec.get("encode"), want_e)):
+            stale.append((segdir, name))
+    for segdir, name in stale:
+        chunkstore.discard(segdir, name)
+    if stale:
+        raise RuntimeError(f"{len(stale)} exported chunk(s) ({stale[0][1]}...) were made with "
+                           f"another measurement or encode — discarded; Topaz makes them again")
+
+
+def _export_rest(p, spec: RenderSpec, abort, progress, should_pause) -> None:
+    """Store mode, before the analysis: export every chunk still on disk, in order (each frees its
+    own room). A unit this render has measured already is copied, not measured again."""
+    import chunkexport
+    ep = getattr(p, "ep", "?")
+    units = _chunk_units(spec)
+    work = _book(p, ANALYSIS_DIR)
+    ticks = [(a + n) / spec.total for _k, a, n, _p in units]
+    for k, a, n, path in units:
+        segdir, name = os.path.dirname(path), os.path.basename(path)
+        if not os.path.exists(path):
+            continue                    # exported (input_stats proved its record whole)
+        _report(progress, ep, spec, "analysis", a / spec.total, seg_done=k,
+                seg_total=len(units), notches=ticks,
+                sub=f"exporting chunk {k + 1} of {len(units)} to make room")
+        stem = os.path.join(work, f"chunk_{k:04d}")
+        mine = (stem + ".bin", dvnative.sidecar_path(stem + ".bin"), stem + ".l4.json")
+        have = (not spec.sdr and os.path.exists(mine[1])
+                and (not spec.with_l4 or os.path.exists(mine[2])))
+        chunkexport.export(segdir, spec, name, a, n, abort=abort, should_pause=should_pause,
+                           measured=mine if have else None)
+
+
+def _adopt_measurements(spec: RenderSpec, work: str) -> None:
+    """Store mode: every exported chunk's measurement into the analysis' work dir, as the unit the
+    analysis would have made for it (chunk_<k>) — analyze_chunks then finds them all published."""
+    os.makedirs(work, exist_ok=True)
+    for k, _a, _n, path in _chunk_units(spec):
+        stem = os.path.join(work, f"chunk_{k:04d}")
+        dst = (stem + ".bin", dvnative.sidecar_path(stem + ".bin"), stem + ".l4.json")
+        if os.path.exists(dst[1]) and (not spec.with_l4 or os.path.exists(dst[2])):
+            continue
+        segdir, name = os.path.dirname(path), os.path.basename(path)
+        if chunkstore.record(segdir, name) is None:
+            continue                    # on disk: the analysis measures it as usual
+        for src, d in zip(chunkstore.measure_paths(segdir, name), dst):
+            if os.path.exists(src):
+                shutil.copyfile(src, d + ".part")
+                os.replace(d + ".part", d)
+
+
+def _store_pieces(spec: RenderSpec) -> list:
+    """Store mode: every chunk's piece, in order. Raises RuntimeError for a chunk still without
+    one (_export_rest exports them all first)."""
+    out = []
+    for _k, _a, _n, path in _chunk_units(spec):
+        segdir, name = os.path.dirname(path), os.path.basename(path)
+        if chunkstore.record(segdir, name) is None:
+            raise RuntimeError(f"{name} has no export")
+        out.append(chunkstore.piece_path(segdir, name))
+    return out
+
+
+def _join_pieces(pieces: list, out: str, abort, on_frac=None) -> float:
+    """The pieces, byte for byte and in order, into `out` (an Annex B ES is its NAL units: a
+    stream of streams is a stream). -> 0.0 CPU (a copy). Aborted between blocks."""
+    total = sum(os.path.getsize(x) for x in pieces) or 1
+    done = 0
+    with open(out, "wb") as w:
+        for piece in pieces:
+            with open(piece, "rb") as r:
+                while True:
+                    if abort is not None and abort.is_set():
+                        raise dvnative.Aborted("aborted (run stopped)")
+                    block = r.read(64 * 1024 * 1024)
+                    if not block:
+                        break
+                    w.write(block)
+                    done += len(block)
+                    if on_frac:
+                        on_frac(done / total)
+    return 0.0
+
+
+def render(p, spec: RenderSpec, abort=None, progress=None, should_pause=None,
+           exports: bool = False) -> tuple:
     """The 'dvrender' stage body -> (ok, msg): write p.dv_render from `spec` (module docstring).
 
     A render already at p.dv_render that passes the self-check is kept as it is. "paused: ..."
@@ -1084,9 +1264,16 @@ def render(p, spec: RenderSpec, abort=None, progress=None, should_pause=None) ->
             have = state["source_frames"]
             if have and have != spec.total:             # 0 = unreadable: the analysis decides
                 return False, f"native render source has {have} frames, the spec {spec.total}"
-        rpu = {} if spec.sdr else _analyse(p, spec, state, abort, progress, should_pause)
+        # STORE MODE (chunkexport): every chunk exported first, then the render from the store
+        store = _store_mode(p, spec, state, exports)
+        if store:
+            _check_store(spec)
+            _export_rest(p, spec, abort, progress, should_pause)
+        rpu = {} if spec.sdr else _analyse(p, spec, state, abort, progress, should_pause,
+                                           store=store)
         enc = (_copy_video(p, spec, rpu, abort, progress) if spec.keep_video
-               else _encode(p, spec, rpu, abort, progress, should_pause))
+               else _encode(p, spec, rpu, abort, progress, should_pause,
+                            pieces=_store_pieces(spec) if store else None))
         why = _publish(p, spec, rpu, progress)
     except dvnative.Paused as e:
         msg = str(e)

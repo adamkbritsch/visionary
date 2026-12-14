@@ -1188,7 +1188,7 @@ def source_hdr10(path):
     return md, cll
 
 
-def _hdr_render_spec(p, route, src) -> tuple:
+def _hdr_render_spec(p, route, src, chunk0=None) -> tuple:
     """dvrender_spec for an HDR intake route (DVRENDER_HDR_ROUTES): no LUT, a PQ picture as it is
     and an HLG one through the HLG -> PQ front end (dvnative.hdr_front_end), BT.2020 limited only.
     The picture is the CFR source — or, for hdr_topaz, Topaz's chunks (nativelane.chunks, checked
@@ -1208,18 +1208,23 @@ def _hdr_render_spec(p, route, src) -> tuple:
     if not cfr.get("frames") or not cfr.get("fps"):
         return None, "the CFR's frame count or frame rate is unknown"
     inputs = [[0, src], [cfr["frames"], None]]
-    picture = src
+    picture, total = src, cfr["frames"]
     if route in DVRENDER_CHUNK_ROUTES:
-        try:
-            inputs = nativelane.chunks(p.segdir, expected=cfr["frames"])
-        except ValueError as e:
-            return None, f"the Topaz chunks: {e}"
+        if chunk0 is not None:
+            inputs = _export_inputs(p, chunk0)
+        else:
+            try:
+                inputs = _chunk_inputs(p, cfr["frames"])
+            except ValueError as e:
+                return None, f"the Topaz chunks: {e}"
+            total = inputs[-1][0]
         picture = inputs[0][1]
-    info = nativelane.probe_stream(picture, extra=("codec_name",))
+    info = (_chunk_probe(picture, extra=("codec_name",)) if route in DVRENDER_CHUNK_ROUTES
+            else nativelane.probe_stream(picture, extra=("codec_name",)))
     if not info:
         return None, "the source could not be probed"
     if route in DVRENDER_CHUNK_ROUTES:
-        ok, why = nativelane.cfr_check(inputs[-1][0], cfr["frames"], info.get("r_frame_rate"),
+        ok, why = nativelane.cfr_check(total, cfr["frames"], info.get("r_frame_rate"),
                                        cfr["fps"])
         if not ok:
             return None, why.replace("chunk 0", "Topaz's chunk 0")
@@ -1273,7 +1278,73 @@ def _hdr_render_spec(p, route, src) -> tuple:
     return spec, ""
 
 
-def _sdr_chunk_render_spec(p, route, *, sdr: bool = False) -> tuple:
+_PROBE_KEYS = ("width", "height", "pix_fmt", "r_frame_rate", "color_primaries", "color_space",
+               "color_transfer", "color_range")
+
+
+def _chunk_probe(path: str, extra: tuple = ()) -> dict:
+    """nativelane.probe_stream of a Topaz chunk — off its export record once the chunk itself was
+    exported (chunkexport: its ProRes is gone), keeping exactly the fields the probe asks for."""
+    import chunkstore
+    import nativelane
+    if not os.path.exists(path):
+        rec = chunkstore.record(os.path.dirname(path), os.path.basename(path))
+        probe = rec.get("probe") if rec else None
+        if isinstance(probe, dict):
+            keep = set(_PROBE_KEYS) | set(extra)
+            return {k: v for k, v in probe.items() if k in keep}
+    return nativelane.probe_stream(path, extra=extra)
+
+
+def _chunk_inputs(p, expected) -> list:
+    """nativelane.chunks for the item's segdir, an exported chunk listed as usual (its export
+    stands in for its file; nativerender reads it from the store)."""
+    import chunkstore
+    import nativelane
+    freed = tuple(chunkstore.exported(p.segdir))
+    return nativelane.chunks(p.segdir, expected=expected, **({"freed": freed} if freed else {}))
+
+
+def _export_inputs(p, chunk0) -> list:
+    """The one-chunk inputs of an EXPORT BASE (chunkexport): chunk 0 alone, [[0, path], [frames,
+    None]] — its picture chain is the movie's; nothing about the other chunks is read."""
+    path, frames = chunk0
+    return [[0, path], [int(frames), None]]
+
+
+def export_base_spec(p, route) -> tuple:
+    """(RenderSpec, "") whose picture chain, bitrate and analysis knobs are the ones item `p`'s
+    render on `route` will have — read off Topaz's chunk 0 (or its export record), the CFR and the
+    source, as dvrender_spec reads them — with chunk 0 alone as its input, or (None, why).
+    chunkexport makes each chunk's one-chunk spec from it while Topaz is still writing the rest
+    (there is no manifest yet). Probes only; writes nothing."""
+    import chunkexport
+    import nativelane
+    if not chunkexport.allowed(p, route):
+        return None, f"route {route or 'unknown'} exports no chunks"
+    src = getattr(p, "source_cfr", None)
+    if not src or not os.path.exists(src):
+        return None, "its CFR source is not on disk"
+    ok, why = nativelane.toolchain_ok()
+    if not ok:
+        return None, f"{TOOLCHAIN_REFUSAL}: {why}"
+    ends = _read_topaz_bounds(p.source_basename)
+    if not ends:
+        return None, "Topaz has not planned its chunks yet"
+    import topaz
+    chunk0 = (os.path.join(p.segdir, topaz.segment_name(0)), int(ends[0]))
+    if route in DVRENDER_HDR_ROUTES:
+        spec, why = _hdr_render_spec(p, route, src, chunk0=chunk0)
+    else:
+        spec, why = _sdr_chunk_render_spec(p, route, chunk0=chunk0)
+    if spec is not None:
+        bad = chunkexport.eligible_spec(spec)
+        if bad:
+            return None, f"its render cannot use exported chunks: {bad}"
+    return spec, why
+
+
+def _sdr_chunk_render_spec(p, route, *, sdr: bool = False, chunk0=None) -> tuple:
     """dvrender_spec for an SDR Topaz chunk route (DVRENDER_SDR_CHUNK_ROUTES): the render from
     Topaz's chunks (nativelane.chunks, checked against the CFR whose audio the remux takes, chunk
     0's rate exactly the CFR's) through dvnative.chunk_front_end — chunk 0's tags, an untagged one
@@ -1291,14 +1362,18 @@ def _sdr_chunk_render_spec(p, route, *, sdr: bool = False) -> tuple:
     cfr = nativelane.cfr_info(p)
     if not cfr.get("frames") or not cfr.get("fps"):
         return None, "the CFR's frame count or frame rate is unknown"
-    try:
-        inputs = nativelane.chunks(p.segdir, expected=cfr["frames"])
-    except ValueError as e:
-        return None, f"the Topaz chunks: {e}"
-    info = nativelane.probe_stream(inputs[0][1], extra=("sample_aspect_ratio",))
+    if chunk0 is not None:
+        inputs, total = _export_inputs(p, chunk0), cfr["frames"]
+    else:
+        try:
+            inputs = _chunk_inputs(p, cfr["frames"])
+        except ValueError as e:
+            return None, f"the Topaz chunks: {e}"
+        total = inputs[-1][0]
+    info = _chunk_probe(inputs[0][1], extra=("sample_aspect_ratio",))
     if not info:
         return None, "Topaz's chunk 0 could not be probed"
-    ok, why = nativelane.cfr_check(inputs[-1][0], cfr["frames"], info.get("r_frame_rate"), cfr["fps"])
+    ok, why = nativelane.cfr_check(total, cfr["frames"], info.get("r_frame_rate"), cfr["fps"])
     if not ok:
         return None, why.replace("chunk 0", "Topaz's chunk 0")
     try:
@@ -1516,8 +1591,11 @@ def _dvrender(p, abort, progress=None, should_pause=None):
     def pause():
         return phase["now"] in (None, "analysis") and bool(should_pause())
 
+    import chunkexport
+    store = {"exports": True} if chunkexport.allowed(p, route) else {}
     ok, msg = nativerender.render(p, spec, abort=abort, progress=report,
-                                  should_pause=pause if should_pause is not None else None)
+                                  should_pause=pause if should_pause is not None else None,
+                                  **store)
     msg = str(msg)
     if ok or msg.startswith("paused:"):
         return ok, msg

@@ -4143,9 +4143,14 @@ class Orchestrator:
                     ok, msg = self._download_once(p, on_progress=self._set_progress,   # this exact source
                                                   should_pause=sp_download)
                 else:
+                    sp_stage = sp_full
+                    if run_st == "topaz" and getattr(p, "movie", False):
+                        # a movie that will run out of room exports finished chunks at each
+                        # segment boundary first (chunkexport; user, 2026-12-13)
+                        sp_stage = self._export_at_boundary(p, ep_disp, sp_full)
                     ok, msg = run_stage(run_st, p, abort=self._abort, progress=self._set_progress,
                                         should_pause=(self._dvrender_pause_predicate(p) if native
-                                                      else sp_full))
+                                                      else sp_stage))
             finally:
                 if native:
                     stop_tick.set()
@@ -4340,6 +4345,62 @@ class Orchestrator:
             self._dvrender_said[key] = say
             logbook.event(f"{ep_disp}: {say}")
         return (route, "") if spec is not None else (None, why or "no route")
+
+    def _export_at_boundary(self, p: EpisodePaths, ep_disp: str, sp):
+        """The Topaz stage's should_pause for a movie: Topaz polls it only BETWEEN segments, so at
+        every boundary the movie first exports finished chunks while it is projected to run out of
+        room (_export_for_room), then the stage's own yield reasons answer."""
+        def poll():
+            if not self._abort.is_set():
+                self._export_for_room(p, ep_disp, sp)
+            return sp()
+        return poll
+
+    def _export_for_room(self, p: EpisodePaths, ep_disp: str, sp) -> int:
+        """chunkexport.make_room for movie `p` at a Topaz segment boundary -> chunks exported. It
+        never fails the Topaz stage: a refusal (a low disk, no spec, a failed check) is logged once
+        per reason and Topaz carries on; the DV step exports the rest in store mode."""
+        import chunkexport
+        import dvnative
+        import routes
+        import stages
+        try:
+            route = routes.item_route(p)
+            if not chunkexport.allowed(p, route):
+                return 0
+            ends = stages._read_topaz_bounds(p.source_basename)
+            if not ends:
+                return 0
+            base, why = stages.export_base_spec(p, route)
+            if base is None:
+                self._export_note(p, f"{ep_disp}: no early chunk export — {why}")
+                return 0
+
+            def on_export(name, i, of):
+                self.state["message"] = (f"{ep_disp}: topaz — exporting finished chunks to make "
+                                         f"room ({name}, {i} of ~{of})")
+            n = chunkexport.make_room(p, base, ends, abort=self._abort, should_pause=sp,
+                                      on_export=on_export)
+            if n:
+                logbook.event(f"{ep_disp}: exported {n} finished chunk(s) to make room before "
+                              f"Topaz goes on")
+            return n
+        except dvnative.Aborted:
+            return 0
+        except dvnative.Paused as e:
+            self._export_note(p, f"{ep_disp}: early chunk export held — {e}")
+        except Exception as e:  # noqa: BLE001 — an export never fails the upscale
+            self._export_note(p, f"{ep_disp}: early chunk export failed — "
+                                 f"{e.__class__.__name__}: {e}")
+        return 0
+
+    def _export_note(self, p: EpisodePaths, line: str) -> None:
+        """Log an early-export refusal once per item and reason (it repeats at every boundary)."""
+        seen = self.__dict__.setdefault("_export_notes", set())
+        key = (self._skip_key(p), line.split(" — ")[-1][:80])
+        if key not in seen:
+            seen.add(key)
+            logbook.event(line)
 
     def _dvrender_pause_predicate(self, p: EpisodePaths):
         """`should_pause` for the 'dvrender' stage (stages._dvrender honours it inside the analysis

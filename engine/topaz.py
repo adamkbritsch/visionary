@@ -19,6 +19,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+import chunkstore
+
 from versions import TOPAZ_APP as APP   # exact-version pin (versions.py) — preflight gates on it
 FFMPEG = f"{APP}/Contents/MacOS/ffmpeg"
 FFPROBE = f"{APP}/Contents/MacOS/ffprobe"
@@ -992,6 +994,17 @@ def _frame_count(path, ffprobe=FFPROBE_HB, *, decode=True) -> int:
     return -1
 
 
+def segment_name(i: int) -> str:
+    """Chunk i's file name in the segdir."""
+    return f"seg_{int(i):04d}.mov"
+
+
+def chunk_valid(path, expected) -> bool:
+    """Is the chunk file at `path` whole: on disk with exactly `expected` frames (public: the
+    early export only takes a chunk Topaz has finished)."""
+    return _seg_valid(path, expected)
+
+
 def _seg_valid(path, expected) -> bool:
     """A segment is reusable on resume only if it exists and has EXACTLY its frames
     (a partial/interrupted segment is re-encoded)."""
@@ -1020,12 +1033,16 @@ def read_manifest(segdir):
 
 def segments_complete(segdir) -> bool:
     """True iff the manifest exists and EVERY listed segment is present with its exact
-    frame count — the resumable Topaz stage's done-marker (replaces the concat output)."""
+    frame count, or exported whole in its place (chunkexport) — the resumable Topaz stage's
+    done-marker (replaces the concat output)."""
     m = read_manifest(segdir)
     if not m or not m.get("segments"):
         return False
     for s in m["segments"]:
-        if not _seg_valid(os.path.join(segdir, s["file"]), s["frames"]):
+        if _seg_valid(os.path.join(segdir, s["file"]), s["frames"]):
+            continue
+        rec = chunkstore.record(segdir, s["file"])      # exported early (chunkexport)
+        if rec is None or (int(rec["start"]), int(rec["frames"])) != (int(s["start"]), int(s["frames"])):
             return False
     return True
 
@@ -1073,10 +1090,16 @@ def upscale_resumable(source, *, segdir, profile=None, scale=2, device=-2, fit_h
     done, entries = 0, []
     nseg = len(segs)
     for i, (a, b) in enumerate(segs):
-        sf = os.path.join(segdir, f"seg_{i:04d}.mov")
+        sf = os.path.join(segdir, segment_name(i))
         n = b - a
         is_last = (i == nseg - 1)                   # last chunk runs to EOF (see below)
         existing = _frame_count(sf) if os.path.exists(sf) else 0
+        if existing <= 0:
+            # EXPORTED early to make room (chunkexport): its ProRes is gone and its export —
+            # measured, encoded, recorded — stands in for it. Never encoded again.
+            rec = chunkstore.record(segdir, os.path.basename(sf))
+            if rec is not None and int(rec["start"]) == a:
+                existing = int(rec["frames"])
         # already encoded? a middle chunk must match its planned length EXACTLY; the last
         # chunk is bounded by EOF, and the source's true decodable tail can be a few frames
         # short of nb_frames, so accept it as long as it reached ~the planned end.
@@ -1123,7 +1146,11 @@ def upscale_resumable(source, *, segdir, profile=None, scale=2, device=-2, fit_h
         done += c
     # All chunks present — record the order + ACTUAL frame counts (no concat).
     write_manifest(segdir, fps, entries)
-    summary = probe(os.path.join(segdir, entries[0]["file"])) if entries else {}
+    # judged on the first chunk still on disk: an exported one's ProRes is gone (chunkexport)
+    on_disk = [e for e in entries if os.path.exists(os.path.join(segdir, e["file"]))]
+    if entries and not on_disk:                 # every chunk exported: nothing left to judge
+        return UpscaleResult(True, 0, done, segdir, "", {})
+    summary = probe(os.path.join(segdir, on_disk[0]["file"])) if on_disk else {}
     return UpscaleResult(is_valid_upscale(summary), 0, done, segdir, "", summary)
 
 
