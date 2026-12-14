@@ -1373,11 +1373,32 @@ class ChunkFrontEnd(unittest.TestCase):
         cases = {"no size": {"color_space": "bt709"},
                  "PQ": dict(self.SUNNY, color_transfer="smpte2084"),
                  "BT.2020": dict(self.SUNNY, color_primaries="bt2020", color_space="bt2020nc"),
-                 "RGB": dict(self.SUNNY, color_space="gbr"),
-                 "too wide square": {"width": 4096, "height": 2160, "sample_aspect_ratio": "4:3"}}
+                 "RGB": dict(self.SUNNY, color_space="gbr")}
         for name, info in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 dvnative.chunk_front_end(info, {"width": 640, "height": 480})
+
+    def test_a_chunk_too_wide_for_the_4k_frame_is_fitted_down_to_its_width(self):
+        # Wedding Crashers (2026-12-13): a 1920x816 source, bucketed 720p by its height, went 4x
+        # and fit to 2160 high — 5082x2160 at sample aspect 14400:14399 (scale=-2's rounding)
+        def zs(w, h):
+            return (f"zscale=w={w}:h={h}:filter=lanczos:param_a=3:rangein=limited:range=limited,"
+                    "format=yuv444p16le,setsar=1")
+        wedding = {"width": 5082, "height": 2160, "sample_aspect_ratio": "14400:14399",
+                   "color_space": "bt709", "color_primaries": "bt709", "color_transfer": "bt709",
+                   "color_range": "tv"}
+        self.assertEqual(dvnative.chunk_front_end(wedding, {"width": 1920, "height": 816}),
+                         zs(3840, 1632))
+        square = dict(wedding, width=5184, sample_aspect_ratio="1:1")       # 1920x800 the same way
+        self.assertEqual(dvnative.chunk_front_end(square, {"width": 1920, "height": 800}),
+                         zs(3840, 1600))
+        anamorphic = {"width": 4096, "height": 2160, "sample_aspect_ratio": "4:3"}
+        self.assertEqual(dvnative.chunk_front_end(anamorphic, {"width": 1920, "height": 1080}),
+                         zs(3840, 1518))
+        # at or under 4096 square nothing changes
+        self.assertEqual(dvnative.chunk_front_end(dict(wedding, width=4096, sample_aspect_ratio="1:1"),
+                                                  {"width": 1920, "height": 1012}), "")
+        self.assertEqual(dvnative.front_end(zs(3840, 1632)), zs(3840, 1632) + ",")   # a legal pre_vf
 
 
 @unittest.skipUnless(os.path.exists(dvnative.FFMPEG) and _have_numpy(), "ffmpeg/numpy not installed")
@@ -1396,6 +1417,19 @@ class ChunkFrontEndInFfmpeg(unittest.TestCase):
                               "-vf", vf + ",showinfo", "-f", "null", "-"], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("s:320x240", out.stderr)
+        self.assertIn("sar:1/1", out.stderr)
+
+    def test_a_too_wide_chunk_comes_out_uhd_wide_and_square(self):
+        # Wedding Crashers' Topaz chunk: 5082x2160 at 14400:14399, as Topaz's scale=-2 tags it
+        vf = dvnative.chunk_front_end({"width": 5082, "height": 2160, "sample_aspect_ratio": "14400:14399",
+                                       "color_space": "bt709", "color_primaries": "bt709"},
+                                      {"width": 1920, "height": 816})
+        out = subprocess.run([dvnative.FFMPEG, "-hide_banner", "-loglevel", "info", "-nostdin",
+                              "-f", "lavfi", "-i", "testsrc2=size=5082x2160:rate=1,format=yuv422p10le,"
+                              "setsar=14400/14399,setparams=range=tv:colorspace=bt709", "-frames:v", "1",
+                              "-vf", vf + ",showinfo", "-f", "null", "-"], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("s:3840x1632", out.stderr)
         self.assertIn("sar:1/1", out.stderr)
 
     def test_the_601_chunk_chain_runs_into_the_lut(self):

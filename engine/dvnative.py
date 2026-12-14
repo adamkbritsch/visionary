@@ -472,27 +472,33 @@ def fit_front_end(info: dict, frame=FIT_FRAME) -> str:
 #              720x480 8:9 -> 3240x2160 8:9) is resampled to square pixels at its own height
 #              (Lanczos, 3 taps; 8:9 -> 2880x2160, 32:27 -> 3840x2160), so the master never
 #              depends on a player honouring a sample aspect. A square chunk keeps its own frame,
-#              as the TV lane's 2880x2160 4:3 episodes always have (no pad: the TV pillarboxes)
+#              as the TV lane's 2880x2160 4:3 episodes always have (no pad: the TV pillarboxes).
+#              A picture wider than CHUNK_MAX_WIDTH square is fitted DOWN to FIT_FRAME's width
+#              instead, unpadded (a 1920x816 scope source's 5082x2160 chunk -> 3840x1632)
 #   3. the LUT chain, unchanged.
 # '' when the chunk already is the LUT's input — square BT.709 limited, every TV-lane chunk.
-CHUNK_MAX_WIDTH = 4096          # the widest square frame it makes (HEVC level 5.1's 4096x2176)
+CHUNK_MAX_WIDTH = 4096          # the widest square frame it makes (HEVC level 5.1's 4096x2176);
+                                # a wider picture is fitted down to FIT_FRAME's width
 
 
 def square_vf(width, height, sar=None) -> str:
-    """PURE. '' for square pixels; else Lanczos to (width x sar, rounded even) x height as 16-bit
-    4:4:4 BT.709 limited, then sar 1. Raises ValueError for an unknown size or a square frame
-    wider than CHUNK_MAX_WIDTH."""
+    """PURE. '' for square pixels no wider than CHUNK_MAX_WIDTH; else a Lanczos step as 16-bit
+    4:4:4 BT.709 limited, then sar 1: non-square pixels to (width x sar, rounded even) x height,
+    and a picture wider than CHUNK_MAX_WIDTH square DOWN to fit_geometry's size in FIT_FRAME,
+    unpadded (FIT DOWN, 2026-12-13): the plan buckets a source by its height alone, so a 1920x816
+    scope source goes 4x and fits to 2160 high, 5082x2160, which becomes 3840x1632 — the UHD-wide
+    scope frame the 720p+ lane already ships. Such a chunk used to be refused at the DV step,
+    after the whole upscale (Wedding Crashers, 75 chunks). Raises ValueError for an unknown size."""
     w0, h0 = _int0(width), _int0(height)
     if w0 <= 0 or h0 <= 0:
         raise ValueError(f"the chunk's size is unknown ({width}x{height})")
     s = _sar(sar)
-    if s == 1:
-        return ""
-    w = _even(Fraction(w0) * s)
+    w, h = _even(Fraction(w0) * s), h0
     if w > CHUNK_MAX_WIDTH:
-        raise ValueError(f"a {w0}x{h0} chunk at sample aspect {sar} is {w} pixels wide square, "
-                         f"over {CHUNK_MAX_WIDTH}")
-    return (f"zscale=w={w}:h={h0}:filter=lanczos:param_a={FIT_TAPS}:rangein=limited:range=limited,"
+        w, h = fit_geometry(w0, h0, sar)[:2]
+    elif s == 1:
+        return ""
+    return (f"zscale=w={w}:h={h}:filter=lanczos:param_a={FIT_TAPS}:rangein=limited:range=limited,"
             "format=yuv444p16le,setsar=1")
 
 
@@ -523,7 +529,7 @@ def chunk_front_end(chunk: dict, source: dict | None = None) -> str:
         fills = fit_geometry(w, h, sar)[:2] == (int(FIT_FRAME[0]), int(FIT_FRAME[1]))
     except ValueError:
         fills = True
-    shape = square_vf(w, h, sar)            # first: it refuses a picture too wide to square
+    shape = square_vf(w, h, sar)            # first: it refuses a chunk of no known size
     if sd and not fills:
         shape = fit_pad_vf(w, h, sar)
     parts = (colour_vf(m, p, full), shape)
