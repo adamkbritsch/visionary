@@ -70,7 +70,8 @@ when MemAvailable stays under its floor for two checks, when the stream turns ou
 over its Wi-Fi (WifiStream), or when the Mac goes away (parent gone, stdout broken, input
 truncated, no data for STALL_SECS). Beside it FastWatch looks every THAW_INTERVAL s (a quarter
 second) at what can't wait: a new process that is a game (only new pids are read), a
-resting game waking up, and a rest manager waking one (its wake marker). Ordinary apps
+resting game waking up, a rest manager waking one (its wake marker), and the console's
+interactive local AI in use (ai_in_use: a process in its user unit's cgroup). Ordinary apps
 (browser, file manager, Steam's own menus) are below those thresholds and do not stop it. A
 Steam launch is a game when its AppId is a real Steam app (< 2^31) or Wine/Proton runs under
 it; a non-Steam shortcut (AppId >= 2^31) running a native Linux program (Firefox, Dolphin, ...)
@@ -209,6 +210,13 @@ WHY_STARTED = "a game started: %s"
 WHY_NO_CAP = "a game is resting and its memory can't be capped"
 WHY_NOT_RESTING = "a game is no longer resting: %s"
 WHY_NO_SCOPE = "could not start its own scope"
+# The console's interactive local AI (the Ally hub, 2026-12-14): llama-server, a systemd --user
+# unit. "Interactive AI wins" over background work, so a process in its cgroup -- serving,
+# loading, or its flock waiter queued on the shared background lock (it waits inside that
+# cgroup) -- is the console in use: status refuses and a running job stops within
+# THAW_INTERVAL, code "busy" (the Mac's line: "it's busy"). Only ever read.
+AI_UNIT = "llama-server.service"
+WHY_AI = "the local AI is in use"
 PF_KTHREAD = 0x00200000
 PF_EXITING = 0x00000004                # /proc/<pid>/stat flags: the task is shutting down
 DEAD_STATES = ("Z", "X", "x")          # /proc/<pid>/stat states of a task that is gone
@@ -933,6 +941,26 @@ def cgroup_frozen(events):
         if len(parts) == 2 and parts[0] == "frozen":
             return {"1": True, "0": False}.get(parts[1])
     return None
+
+
+def ai_cgroup(uid=None):
+    """The cgroup v2 path of the console's local AI (AI_UNIT) under this user's manager."""
+    uid = os.getuid() if uid is None else int(uid)
+    return "/user.slice/user-%d.slice/user@%d.service/app.slice/%s" % (uid, uid, AI_UNIT)
+
+
+def ai_in_use(sys_root, uid=None):
+    """True while the console's local AI has a process in its cgroup (AI_UNIT; see WHY_AI).
+    No cgroup (the unit not running) or an empty cgroup.procs is False; a cgroup that is there
+    but can't be read counts as in use (fail closed: interactive AI wins). Only ever read."""
+    path = ai_cgroup(uid)
+    try:
+        with open(cgroup_file(sys_root, path, "cgroup.procs")) as f:
+            return any(line.strip() for line in f)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return os.path.lexists(cgroup_dir(sys_root, path))
 
 
 _SCOPE_RE = re.compile(r"app-steam-app(\d+)-\d+\.scope")
@@ -1863,6 +1891,7 @@ class FastWatch:
     """The quick half of "a game stops a job at once": ONE light thread for the whole encode,
     a look every `interval` s (the 2-s watchdog keeps the full checks as the backstop). Each
     look, in this order:
+      0. the console's local AI (ai_in_use): a process in its cgroup -> WHY_AI, code "busy";
       1. a rest manager's wake marker (rest_marker): a game waking up -> WHY_WAKING; and its
          holds (rest_holds): a watched game it no longer holds at "rest" while the console
          rests -- back on its home or its quick menu, the console in use -> WHY_NOT_RESTING;
@@ -1876,7 +1905,7 @@ class FastWatch:
          stat and cmdline read (once more on the next look, in case it had not exec'd yet);
          one that could be a game sends `scan` -- the job's whole game check, every rule
          included -- over a fresh /proc, and a running game -> WHY_STARTED.
-    Any of them stops the job with code "game" (on_stop(why, code)). start(procs) starts the
+    Any of 1-3 stops the job with code "game" (on_stop(why, code)). start(procs) starts the
     thread -- procs: what the job's first game check saw -- and it ends with the job's
     `stop`, close() or a stop it sends; a failure ends the job (on_fail(exc): no fast
     protection, fail closed). on_rest_manager() is called once, the first time the rest
@@ -1995,6 +2024,8 @@ class FastWatch:
     # -- one look, the thread
     def tick(self):
         """One look -> (why, code) of a stop, else None."""
+        if ai_in_use(self.sys_root):
+            return WHY_AI, "busy"
         marker = rest_marker(self.cfg.rest_file, self.wall)
         if marker is not None and self.on_rest_manager is not None:
             seen, self.on_rest_manager = self.on_rest_manager, None
@@ -2287,7 +2318,8 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
     dir must not read as busy). "game" is a running game -- one at rest for less than
     cfg.rest_min_age still counts as one (RestSeen, on `rest_clock`) --; a resting one
     (scan_games) is only named, as "resting_game", and a game a rest manager is waking up
-    (rest_marker) refuses as "game" too. Low memory refuses as "low_memory" (memory_verdict:
+    (rest_marker) refuses as "game" too; the console's local AI in use (ai_in_use) refuses as
+    "busy", WHY_AI. Low memory refuses as "low_memory" (memory_verdict:
     beside a resting game it takes more, and an unreadable MemAvailable refuses then);
     "mem_available_gb" is None when /proc/meminfo can't be read. "sleep_block" is
     sleep_block()'s answer, for Setup only: it never makes the status not ok, and where a rest
@@ -2335,6 +2367,7 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
     else:
         gpu = gpus.sample(procs, own, clock())
     waking = rest_marker(cfg.rest_file) is True
+    ai = ai_in_use(cfg.sys)
     heavy = None
     if cpu is not None and cpu[0] > CPU_CORES_LIMIT:
         heavy = cpu[1]
@@ -2355,6 +2388,8 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
         code, why = "game", "game running: %s" % game
     elif waking:
         code, why = "game", WHY_WAKING
+    elif ai:
+        code, why = "busy", WHY_AI
     elif busy_jobs:
         code, why = "busy", "busy: encoding job %s" % busy_jobs[0]
     elif bg_busy:
@@ -2371,7 +2406,7 @@ def compute_status(cfg, runner=None, exclude_job=None, ssh_connection=None, self
         code, why = "zstd_missing", "zstd missing: %s" % cfg.zstd
     else:
         code, why = "ready", "ready"
-    ok = bool(ac and link_ok and not game and not waking and not heavy and mem_ok
+    ok = bool(ac and link_ok and not game and not waking and not ai and not heavy and mem_ok
               and free >= cfg.min_free_gb and ver and zstd_ok and not busy_jobs and not bg_busy)
     return {"ok": ok, "why": why, "code": code, "ac": ac, "ethernet": ethernet, "game": game,
             "resting_game": resting, "heavy": heavy, "free_gb": round(free, 1),
@@ -2744,6 +2779,8 @@ class EncodeJob:
                 wifi.update(reader, ethernet_links(cfg.sys))   # on whatever link that rides
             if self._check_games(procs):          # from the start: a game resting already
                 return
+            if ai_in_use(cfg.sys):
+                return self.abort("yielded", WHY_AI, "busy")
             try:
                 self.fast.start(procs)            # the quick looks take over from this one
             except Exception as e:                # fail closed: no fast protection -> stop
@@ -2757,6 +2794,8 @@ class EncodeJob:
                 own = own_tree(procs, me, self.ppid0, self._kids())
                 if self._check_games(procs):
                     return
+                if ai_in_use(cfg.sys):            # the backstop: FastWatch stops it first
+                    return self.abort("yielded", WHY_AI, "busy")
                 if not self.remote:               # remote: no Ethernet asked (a lost tunnel
                     links = ethernet_links(cfg.sys)   # ends the ssh, read as disconnected)
                     if not links:

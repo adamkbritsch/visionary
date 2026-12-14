@@ -1521,6 +1521,49 @@ class WakeMarker(Tmp):
         self.assertEqual(vworker.Config({"XDG_RUNTIME_DIR": "/r"}).rest_file, "/r/ally-rest.json")
 
 
+class LocalAi(Tmp):
+    """The console's interactive local AI (the Ally hub, 2026-12-14): a process in llama-server's
+    user-unit cgroup is the console in use -- status refuses, a job stops within a quarter
+    second, code "busy". The cgroup is only ever read."""
+
+    def ai_procs(self, text=None):
+        path = os.path.join(self.sys, "fs", "cgroup") + vworker.ai_cgroup() + "/cgroup.procs"
+        if text is not None:
+            write(path, text)
+        return path
+
+    def test_the_reading(self):
+        self.assertFalse(vworker.ai_in_use(self.sys))                  # no unit: no cgroup
+        self.ai_procs("")
+        self.assertFalse(vworker.ai_in_use(self.sys))                  # the unit, empty
+        self.ai_procs("4321\n")
+        self.assertTrue(vworker.ai_in_use(self.sys))                   # serving / its flock waiter
+        self.assertFalse(vworker.ai_in_use(self.sys, uid=os.getuid() + 1))   # another user's
+        self.assertEqual(vworker.ai_cgroup(1000), "/user.slice/user-1000.slice/user@1000.service/"
+                                                  "app.slice/llama-server.service")
+        os.remove(self.ai_procs())
+        os.mkdir(self.ai_procs())                                      # there, unreadable as a file
+        self.assertTrue(vworker.ai_in_use(self.sys))                   # fail closed
+
+    @unittest.skipUnless(ZSTD, "zstd not installed")
+    def test_status_refuses_while_the_ai_is_in_use(self):
+        self.ai_procs("4321\n")
+        st = self.status()
+        self.assertEqual((st["ok"], st["code"], st["why"]), (False, "busy", vworker.WHY_AI))
+        self.assertFalse(vworker.heavy_only(dict(st, heavy="x 2.0 cores"), self.cfg()))
+        self.ai_procs("")
+        st = self.status()
+        self.assertEqual((st["ok"], st["code"]), (True, "ready"))
+
+    def test_the_fast_watch_stops_for_it_first(self):
+        fw = vworker.FastWatch(self.cfg(), threading.Event(), lambda *a: None, lambda e: None)
+        self.assertIsNone(fw.tick())
+        self.ai_procs("4321\n")
+        self.assertEqual(fw.tick(), (vworker.WHY_AI, "busy"))
+        write_rest_file(self.rest_file, state="resting", waking=local_time(time.time()))
+        self.assertEqual(fw.tick(), (vworker.WHY_AI, "busy"))          # before a waking game
+
+
 class WatcherThreads(Tmp):
     """A2: a watcher thread that can't start never keeps finish() from deleting the job's
     files and printing its VWORKER line, and no watcher thread outlives finish()."""
@@ -3781,6 +3824,31 @@ class EncodeEndToEnd(EncodeBase):
         run.feed(b"")
         self.assertEqual(run.wait(), 77, run.stderr[-800:])
         self.assertEqual((run.vline()["why"], run.vline()["code"]), ("a game is waking up", "game"))
+
+    def test_the_local_ai_waking_mid_job_yields_within_a_quarter_second(self):
+        # 2026-12-14 06:23: a job in plain idle held the background lock, and the AI's wake
+        # (flock -w 30, waiting inside llama-server's cgroup) was refused after 30 s
+        procs = os.path.join(self.sys, "fs", "cgroup") + vworker.ai_cgroup() + "/cgroup.procs"
+        run = self.start("seg_ai", 50, dv=False, VWORKER_WATCH_INTERVAL=30)
+        pid = self.wait_started()
+        time.sleep(0.5)
+        self.assertIsNone(run.p.poll(), run.stderr[-800:])
+        write(procs, "4321\n")                                    # the AI's flock waiter
+        t0 = time.monotonic()
+        rc = run.wait()
+        elapsed = time.monotonic() - t0
+        note_latency("local AI, end to end", elapsed)
+        self.assertEqual(rc, 75, run.stderr[-800:])
+        self.assertEqual(run.vline(), {"result": "yielded", "why": vworker.WHY_AI,
+                                       "frames": 0, "code": "busy"})
+        self.assertLess(elapsed, 0.75)
+        self.assert_cleaned("seg_ai", pid)
+        os.remove(self.ran)
+        run = self.start("seg_ai2", 4, dv=False)                  # and none starts meanwhile
+        run.feed(b"")
+        self.assertEqual(run.wait(), 77, run.stderr[-800:])
+        self.assertEqual((run.vline()["why"], run.vline()["code"]), (vworker.WHY_AI, "busy"))
+        self.assertFalse(os.path.exists(self.ran))
 
     def test_a_sigstopped_game_continued_mid_job_yields_at_once(self):
         self.resting_gta(frozen=False, state="T")
